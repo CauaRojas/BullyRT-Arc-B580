@@ -24,12 +24,15 @@ public:
     HRESULT Unwrap(IDirect3DResource9* res9, ID3D12Resource** out);
     HRESULT Return(IDirect3DResource9* res9);
 
-    ID3D12GraphicsCommandList* BeginCommandList();
+    // who: for the GPU trace, a string that stays.
+    ID3D12GraphicsCommandList* BeginCommandList(const char* who);
     uint64_t                   Execute(ID3D12GraphicsCommandList* list);
     uint64_t                   Signal();
+    uint64_t                   SignaledValue();
     uint64_t                   CompletedValue() const;
-    void                       Wait(uint64_t value);
-    void                       WaitIdle();
+    // False: the GPU did not get there. What it may still use must not be freed then.
+    bool                       Wait(uint64_t value);
+    bool                       WaitIdle();
     void                       DeferredRelease(IUnknown* obj);
     void                       CollectGarbage();
 
@@ -41,10 +44,12 @@ private:
         ComPtr<ID3D12GraphicsCommandList> list;
         uint64_t                          fenceValue = 0;
         bool                              open = false;
+        uint32_t                          trace = 0;
     };
     struct Deferred {
         ComPtr<IUnknown> object;
-        uint64_t         fenceValue;
+        uint64_t         fenceValue;  // 0: spliced work that was posted before is not on the queue yet
+        uint32_t         posted;
     };
 
     void QueryCaps(IDXGIAdapter1* adapter);
@@ -52,7 +57,6 @@ private:
     ComPtr<ID3D12Device>          m_device;
     ComPtr<ID3D12CommandQueue>    m_queue;
     ComPtr<ID3D12Fence>           m_fence;
-    HANDLE                        m_fenceEvent = nullptr;
     uint64_t                      m_nextFenceValue = 1;
     uint64_t                      m_lastSignaled = 0;
     ComPtr<IDirect3DDevice9On12>  m_device9On12;

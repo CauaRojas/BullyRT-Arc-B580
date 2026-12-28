@@ -189,6 +189,10 @@ RECT Display::MonitorRect(HWND wnd) const
 void Display::MakeRealParameters(const D3DPRESENT_PARAMETERS& game, HWND focusWindow, D3DPRESENT_PARAMETERS* real)
 {
     *real = game;
+    if (GetConfig().singleSample) {
+        real->MultiSampleType = D3DMULTISAMPLE_NONE;
+        real->MultiSampleQuality = 0;
+    }
     if (!m_vsync) {
         if (game.PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE) BDX_INFO("Display: the game asked for present interval 0x%x: no vsync", game.PresentationInterval);
         real->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
@@ -215,6 +219,7 @@ void Display::MakeRealParameters(const D3DPRESENT_PARAMETERS& game, HWND focusWi
 
 void Display::ApplyWindow()
 {
+    if (GetConfig().backgroundTest) return;
     HWND wnd = TargetWindow();
     if (!m_borderless || !wnd) return;
 
@@ -232,6 +237,7 @@ void Display::ApplyWindow()
 
 void Display::Maintain()
 {
+    if (GetConfig().backgroundTest) return;
     HWND wnd = TargetWindow();
     if (!m_borderless || !wnd) return;
     const uint64_t now = GetTickCount64();

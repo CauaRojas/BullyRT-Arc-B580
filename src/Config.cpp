@@ -69,6 +69,8 @@ void Config::Load()
     if (backendStr == L"native")        backend = Backend::Native;
     else if (backendStr == L"external") backend = Backend::External;
     else                                backend = Backend::D3D9On12;
+    singleSample = backend == Backend::D3D9On12 && GetInt("Display", "SingleSample", 0) != 0;
+    backgroundTest = getenv("ARC_TEST") != nullptr;
 
     externalDll = GetString("Renderer", "ExternalDll", L"");
     if (!externalDll.empty() && !(externalDll.size() > 1 && externalDll[1] == L':'))

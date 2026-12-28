@@ -632,7 +632,8 @@ bool Open() { return g_open; }
 
 void Frame(IDirect3DDevice9* device)
 {
-    const bool key = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+    static const bool noKeys = getenv("BULLYRT_TEST_NOKEYS") != nullptr;
+    const bool key = !noKeys && (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
     static bool s_testOpen = getenv("BULLYRT_TEST_MENU") != nullptr;
     const bool toggled = (key && !g_keyDown) || s_testOpen;
     s_testOpen = false;

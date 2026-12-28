@@ -1,5 +1,6 @@
 #include "Direct3D9Proxy.h"
 #include "Device9Proxy.h"
+#include "../Config.h"
 #include "../Display.h"
 
 namespace bdx12 {
@@ -73,6 +74,11 @@ HRESULT Direct3D9Proxy::CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, HWND h
              DeviceType, BehaviorFlags, realPp.BackBufferWidth, realPp.BackBufferHeight,
              realPp.BackBufferFormat, realPp.Windowed, realPp.MultiSampleType);
 
+    // The lab switches it by environment, without touching the ini.
+    static const char* const lab = getenv("ARC_TEST") ? getenv("ARC_RENDERTHREAD") : nullptr;
+    const bool renderThread = lab ? atoi(lab) != 0 : GetConfig().GetInt("Renderer", "RenderThread", 0) != 0;
+    if (renderThread) BehaviorFlags |= D3DCREATE_MULTITHREADED;
+
     IDirect3DDevice9* dev = nullptr;
     const HRESULT hr = m_real->CreateDevice(real, DeviceType, hFocusWindow, BehaviorFlags, &realPp, &dev);
     if (FAILED(hr)) {
@@ -80,7 +86,7 @@ HRESULT Direct3D9Proxy::CreateDevice(UINT Adapter, D3DDEVTYPE DeviceType, HWND h
         return hr;
     }
 
-    *ppDevice = new Device9Proxy(dev, this, &realPp, hFocusWindow, real, DeviceType);
+    *ppDevice = Device9Proxy::GameDevice(new Device9Proxy(dev, this, &realPp, hFocusWindow, real, DeviceType), renderThread);
     Display::Get().ApplyWindow();
     return hr;
 }

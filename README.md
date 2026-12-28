@@ -1,127 +1,93 @@
-# BullyRT
+# BullyRT for Intel Arc B580
 
-BullyRT is a replacement `d3d9.dll` for **Bully: Scholarship Edition** on PC. It runs the game on Direct3D 12 through Microsoft's D3D9On12 and adds hardware ray-traced lighting: sun shadows, global illumination, reflections, the game's own lamps and volumetric light.
+A personal **Intel Arc B580** fork of [lucid29a's BullyRT](https://github.com/lucid29a/BullyRT) for *Bully: Scholarship Edition* on PC. I tuned it for **1080p output and a 60 FPS target** on that card. Other GPUs are untested here.
 
-The game still renders its own scene. BullyRT reads what the game draws, rebuilds it for ray tracing in a separate 64-bit process and lights it there, then puts the result back into the frame.
+![Afternoon sunlight crossing the Bullworth crest inside the main entrance](docs/screenshots/entrance.jpg)
 
-> [!NOTE]
-> This is a fan project. It is not affiliated with or endorsed by Rockstar Games. It contains no game files: you need your own copy of the game.
+*Bullworth Academy, main entrance. Captured during a walk from the principal's office.*
 
-## Features
+**Source only.** Bring your own game and build locally. There are no prebuilt downloads for this fork. For the original project and its releases, visit [upstream](https://github.com/lucid29a/BullyRT).
 
-- Direct3D 9 on Direct3D 12 through D3D9On12, the component that ships with Windows 10 and 11.
-- Ray-traced sun and moon shadows, denoised with NVIDIA NRD (SIGMA).
-- Diffuse global illumination with a world-space radiance cache (SHaRC), denoised with NRD (REBLUR).
-- Ray-traced reflections on glossy surfaces.
-- Local lights sampled with ReSTIR (RTXDI): street lamps, wall lamps, ceiling fixtures, signs and car headlights.
-- A light catalog built from the game's own models and 2dfx light data. Lamps turn on and off with the game's clock, as the game decides.
-- Volumetric light and fog, a physical sky with clouds, and weather and time of day taken from the game's time cycle.
-- An in-game menu, opened with **Insert**, for every setting. It can also set the game's clock, season and weather, and edit the time cycle live.
-- Game fixes: longer draw distance, larger object pools and heap, and D3DX effects that load above 2 GB of address space.
+## What changed on the B580
 
-## Requirements
+The original renderer captures the game's Direct3D 9 scene and sends it to a separate 64-bit process for hardware ray tracing. This fork keeps that design and changes how frames reach the GPU and how the light looks when they come back.
 
-- Bully: Scholarship Edition for PC, version 1.200 (Steam).
-- Windows 10 or 11, 64-bit.
-- A GPU with DirectX 12 ray tracing (DXR 1.1). Development and testing were done on an NVIDIA GeForce RTX 4070 Laptop GPU.
+- A render thread handles graphics work alongside the game. The bridge synchronizes shared resources, caches pipelines and manages GPU memory in the background.
+- The Arc preset traces at one third of the output width and height, uses NRD for denoising and reconstructs shadows at edges. At 1920 x 1080 that means a 640 x 360 tracing grid before reconstruction.
+- The lighting blends back 65% of the original color grade. Local fixtures, window light and contact shadows give interiors more depth. The main hall keeps the entrance windows lit as you approach from the stairs.
 
-## Installation
+| Across campus | Library balcony | Chemical plant |
+|:---:|:---:|:---:|
+| [![The courtyard outside the library](docs/screenshots/campus.jpg)](docs/screenshots/campus.jpg) | [![Warm light over the library shelves and reading tables](docs/screenshots/library.jpg)](docs/screenshots/library.jpg) | [![Green industrial lighting along a metal walkway](docs/screenshots/chemical-plant.jpg)](docs/screenshots/chemical-plant.jpg) |
 
-1. Download the latest build from the [Releases](../../releases) page.
-2. Copy everything in the archive into the game folder, next to `Bully.exe`: `d3d9.dll`, `BullyDX12.ini` and the `BullyDX12` folder.
-3. Start the game. Press **Insert** to open the menu.
+These are gameplay captures from the B580. Click a thumbnail for the full frame.
 
-To uninstall, delete `d3d9.dll`, `BullyDX12.ini` and the `BullyDX12` folder.
+## Build from source
 
-Another `d3d9.dll` (an ASI loader, ENB) cannot be used at the same time. ReShade installed as `dxgi.dll` is not supported either, because BullyRT renders through DXGI itself.
+Use 64-bit Windows 10 or 11, the PC version of Bully (Steam 1.200), Git with Git LFS, Visual Studio 2022 with **Desktop development with C++**, CMake tools, a recent Windows SDK with FXC and DXC, and Python 3. The first build downloads dependencies.
 
-## Settings
+From the root of a Git checkout, run these commands in Command Prompt. GitHub's ZIP download leaves out submodules.
 
-Everything is in `BullyDX12.ini` and in the in-game menu. **Info > Reset all settings** puts the menu's settings back to their defaults.
-
-| Setting | Where | What it does |
-|---|---|---|
-| Ray resolution | `[RaytracingBridge] RtScale` | 1 full, 2 half, 3 third. The largest effect on performance. |
-| Denoiser | `[RTOptions] Denoiser` | 0 NRD (default), 1 DLSS Ray Reconstruction. |
-| Lighting | `[RTOptions] Lighting` | 0 off, 1 medium, 2 ultra, 3 psycho: how much indirect light is traced. |
-| Draw distance | `[Culling] DrawDistance` | How much farther objects keep their detailed model. 1 is the game's own distance. |
-| Renderer | `[Renderer] Backend` | `D3D9On12` (default), or `Native` to run the stock Direct3D 9 without any of the above. |
-| Safe mode | `[Safety] Guard` | 1 (default) turns the safe mode below on, 0 turns it off. |
-
-### Safe mode
-
-At every start BullyRT writes to `BullyDX12.log` which Windows build it runs on, which system DLLs it found and which of its own files are in place. If something it needs is missing (no Direct3D 12, no D3D9On12, the `bridge` folder not copied), it falls back to the stock Direct3D 9 instead of leaving the game without a picture.
-
-It also remembers starts that did not finish, in `%LOCALAPPDATA%\BullyDX12\state.txt`. After two in a row the next start runs without the extensions (no ray tracing, no game patches). After three it runs on the stock Direct3D 9. A start that runs for a few seconds, or a normal exit, puts everything back. The log says `SAFE MODE` when this happens. To force a normal start, delete `state.txt`.
-
-DLSS Ray Reconstruction needs NVIDIA's [`nvngx_dlssd.dll`](https://github.com/NVIDIA/DLSS/raw/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlssd.dll) (DLSS SDK 310.9.16, not included) in `BullyDX12\bridge`. Without it, NRD is used.
-
-## Building
-
-You need Visual Studio 2022 or 2026 with the **Desktop development with C++** workload and the Windows SDK, which provides `fxc` and `dxc`. Python 3 is only needed for the tools.
-
-```
-git clone --recursive https://github.com/lucid29a/BullyRT.git
-cd BullyRT
-build.bat Release "C:\Program Files (x86)\Steam\steamapps\common\Bully Scholarship Edition"
+```bat
+git lfs install --local
+git submodule update --init
+build.bat Release
 ```
 
-`build.bat` builds the 32-bit part (`d3d9.dll` and the extensions) and the 64-bit ray tracing process (`BullyRTBridge.exe`). When a game folder is given, the build is copied there. Copy `dist\BullyDX12.ini` next to `Bully.exe` the first time.
+The script builds the Win32 game proxy and extensions in `build` and the x64 ray-tracing bridge in `build64`. It leaves your game folder alone.
 
-The light catalog is generated from your copy of the game:
+## Try it in a separate game copy
 
-```
-python tools\lampcatalog.py "<game folder>" "<game folder>\BullyDX12\bridge\lamps.dat"
-```
+> [!IMPORTANT]
+> Use a disposable, writable copy of the game. This branch redirects the game's Documents lookup to a private folder. It exits with code 83 if the executable or the save folders fail validation. Keep your real saves backed up and use ordinary folders, never junctions or symlinks.
 
-## How it works
+1. In the copy, create `TestSaves\Bully Scholarship Edition` beside `Bully.exe`. Start fresh or copy a spare save into that folder. Leave your original save where it is.
+2. Copy these files into the **game copy**, creating the destination folders as needed.
 
-```
-Bully.exe (32-bit)
-  d3d9.dll           Direct3D 9 proxy on D3D9On12, extension host
-    PostFX.dll           tone and sharpening
-    RaytracingBridge.dll captures the scene, game patches, menu
-        | shared memory and shared D3D12 resources
-BullyRTBridge.exe (64-bit)
-  DXR 1.1 inline ray tracing, NRD, RTXDI, SHaRC, volumetrics
-```
-
-GPU drivers do not expose DXR to 32-bit processes, and `Bully.exe` is 32-bit. That is why the ray tracing runs in a separate 64-bit process on the same GPU. The game's frame, depth and G-buffer are shared with it, and the lit image comes back the same way.
-
-| Folder | Contents |
+| From the repository | Destination relative to the game copy |
 |---|---|
-| `src` | The `d3d9.dll` proxy, D3D9On12 backend, display handling, extension manager. |
-| `include` | The extension API (`BullyDX12.h`). |
-| `extensions` | `PostFX`, `RaytracingBridge` (scene capture, game patches, menu), `RaytracingFoundation`. |
-| `bridge` | The 64-bit ray tracing process and its shaders. |
-| `tools` | Scripts that read the game's data: light catalog, 2dfx lights. |
-| `tests` | Replay of captured frames, integration tests. |
+| `build\Release\d3d9.dll` | `d3d9.dll` |
+| `dist\BullyDX12.ini` | `BullyDX12.ini` |
+| `build\extensions\PostFX\Release\PostFX.dll` | `BullyDX12\extensions\PostFX.dll` |
+| `build\extensions\RaytracingBridge\Release\RaytracingBridge.dll` | `BullyDX12\extensions\RaytracingBridge.dll` |
+| `build64\Release\BullyRTBridge.exe` | `BullyDX12\bridge\BullyRTBridge.exe` |
+| `build64\Release\D3D12\D3D12Core.dll` | `BullyDX12\bridge\D3D12\D3D12Core.dll` |
+| `bridge\materials.ini` | `BullyDX12\bridge\materials.ini` |
 
-## Reporting problems
+3. Generate the lamp catalog from your own game files. Replace the example path in both arguments.
 
-Please attach:
+```bat
+python tools\lampcatalog.py "C:\Games\BullyLab" "C:\Games\BullyLab\BullyDX12\bridge\lamps.dat"
+```
 
-- `BullyDX12.log` from the game folder, or from `%LOCALAPPDATA%\BullyDX12` if the game folder is not writable.
-- `%LOCALAPPDATA%\BullyDX12\startup.txt` if the game does not start. Its last line shows the last step that was reached.
-- `BullyDX12\bridge\BullyRTBridge.log`.
-- For a visual problem, a capture made with **Ctrl+Alt+F12** at that spot. It is saved in `BullyDX12\bridge\dumps`.
-- Your GPU, driver version and Windows version.
+4. The 60 FPS setup used SilentPatch for Bully with `FPSLimit = 60` and `CustomMemoryMgr = 0`. Supply it and a compatible ASI loader separately. Keep `d3d9.dll` for BullyRT. The renderer alone does not raise the game's stock cap.
+5. Start the copy. **Insert** opens the renderer menu. **F9** toggles ray tracing. The preset uses borderless desktop resolution, so use a 1080p desktop to match the captures.
 
-## Known issues
+## Testing notes
 
-- On Windows 10 the ray tracing needs Shader Model 6.6, which comes from the `BullyDX12\bridge\D3D12` folder in the archive. Keep it there.
-- On at least one Windows Insider build (26300) the window stays blank or white while the game runs. This is being investigated: please send both logs.
-- Performance depends heavily on the ray resolution. If the frame rate is low, set Ray resolution to Third.
-- Moving characters are lit from fewer samples than the world and can look softer.
+The first launch after clearing the shader cache can take about a minute. Frame pacing varies with the scene. The 60 FPS target is not a guarantee, and game timing has not been verified across every mission or minigame.
+
+For startup problems check `BullyDX12.log` and `BullyDX12\bridge\BullyRTBridge.log`. Logs can contain local paths. Review them before sharing.
+
+To try the optional [Lighting Lab script](tools/LightingLab.lua) with [Derpy's Script Loader 5](https://bullylua.neocities.org/downloads), place it in `_derpy_script_loader\scripts`. Press **F6** in free roam to inspect the comic shop and basement. Use a disposable save, avoid missions and allow each area to load before jumping again. Rapid jumps have stalled the game in testing.
+
+## Contributions
+
+This is my personal B580 setup. I don't take pull requests or provide build support. Fork it, build it and make it yours. You have access to the same AI tools I do.
 
 ## Credits and license
+
+The original [BullyRT v0.1.2](https://github.com/lucid29a/BullyRT/tree/v0.1.2) is by **lucid29a**. The Arc fork changes the renderer, lighting, memory management, diagnostics and preset. See the Git history for dated changes.
 
 BullyRT is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).
 
 It uses:
 
 - [D3D9On12](https://github.com/microsoft/D3D9On12) by Microsoft, the system component.
-- [NRD](https://github.com/NVIDIA-RTX/NRD), [NRI](https://github.com/NVIDIA-RTX/NRI), [RTXDI](https://github.com/NVIDIA-RTX/RTXDI-Library), [RTXGI / SHaRC](https://github.com/NVIDIA-RTX/RTXGI) and [DLSS](https://github.com/NVIDIA/DLSS) by NVIDIA.
+- [NRD](https://github.com/NVIDIA-RTX/NRD), [NRI](https://github.com/NVIDIA-RTX/NRI), [RTXDI](https://github.com/NVIDIA-RTX/RTXDI-Library), [SHaRC](https://github.com/NVIDIA-RTX/SHARC) and [DLSS](https://github.com/NVIDIA/DLSS) by NVIDIA.
 - [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut.
 
-These are included as git submodules under `external`, each with its own license.
+The NVIDIA libraries and Dear ImGui are separate Git submodules under `external`.
+Their own licenses apply. See [Distribution notes](DISTRIBUTION.md) before packaging a build.
+
+Bully: Scholarship Edition and its game assets belong to their respective owners. This unofficial fan project is unaffiliated with Rockstar Games. No game installation files are included.

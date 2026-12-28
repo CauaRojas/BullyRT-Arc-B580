@@ -1,6 +1,7 @@
 // BullyDX12 - d3d9.dll proxy that runs Bully: Scholarship Edition on Direct3D 12 via D3D9On12.
 
 #include "Common.h"
+#include "HangTrace.h"
 #include "Backend.h"
 #include "Config.h"
 #include "D3D12Context.h"
@@ -55,13 +56,38 @@ FARPROC SystemProc(const char* name)
 
 using namespace bdx12;
 
+// The game asks for Direct3D 9 again after the menu, for its list of modes. Each time another D3D9On12 was made on the
+// device that is drawing at that moment, and thrown away again. [Renderer] OneDirect3D = 1: it gets the first one again.
+static BackendResult Direct3DFor(UINT sdkVersion)
+{
+    static const bool one = GetConfig().GetInt("Renderer", "OneDirect3D", 0) != 0;
+    if (!one) return CreateBackend(sdkVersion, GetConfig());
+    static std::mutex mutex;
+    static BackendResult first;  // our reference, until the process ends
+    static UINT firstSdk = 0;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (first.d3d9 && firstSdk == sdkVersion) {
+        first.d3d9->AddRef();
+        BDX_INFO("Backend: the first Direct3D 9 again");
+        return first;
+    }
+    const BackendResult r = CreateBackend(sdkVersion, GetConfig());
+    if (r.d3d9 && r.type == Backend::D3D9On12 && !first.d3d9) {
+        first    = r;
+        firstSdk = sdkVersion;
+        r.d3d9->AddRef();
+    }
+    return r;
+}
+
 extern "C" IDirect3D9* WINAPI BDX_Direct3DCreate9(UINT sdkVersion)
 {
     Startup("Direct3DCreate9 called by the game");
     InitializeOnce();
     BDX_INFO("Direct3DCreate9(SDK %u)", sdkVersion);
 
-    BackendResult r = CreateBackend(sdkVersion, GetConfig());
+    hang::Start();
+    BackendResult r = Direct3DFor(sdkVersion);
     Startup(r.d3d9 ? "renderer backend created" : "renderer backend FAILED");
     if (!r.d3d9) return nullptr;
 
@@ -158,6 +184,28 @@ BDX_RAW_FORWARD(PSGPSampleTexture)
 BDX_RAW_FORWARD(DebugSetLevel)
 BDX_RAW_FORWARD(DebugSetMute)
 BDX_RAW_FORWARD(Direct3D9EnableMaximizedWindowedModeShim)
+
+// Steam 1.200. When all 200 entries are occupied the allocator returns null.
+// The original branch skips construction but still calls the method at 5E61B0.
+// Use the existing failed-creation path. EBX is zero, so it skips release.
+static bool GuardFullPool()
+{
+    if (reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000) return false;
+    auto site = reinterpret_cast<uint8_t*>(0x5E6829);
+    const uint8_t allocation[] = {0x8B,0x0D,0x24,0xF6,0xC0,0,0xE8,0xEC,0xED,0xFF,0xFF,
+                                  0x3B,0xC3,0x74,0x09,0x8B,0xC8,0xE8,0x61,0xEF,0xFF,0xFF};
+    const uint8_t failure[] = {0x85,0xDB,0x74,0x09,0x6A,0x01,0x8B,0xCB,0xE8,0xA2,0xF7,0xFF,0xFF,
+                               0x8B,0x8E,0x20,0x03,0,0};
+    if (memcmp(site, allocation, sizeof allocation) ||
+        memcmp(reinterpret_cast<const void*>(0x5E6891), failure, sizeof failure)) return false;
+    auto offset = site + 14;
+    DWORD old, tmp;
+    if (!VirtualProtect(offset, 1, PAGE_EXECUTE_READWRITE, &old)) return false;
+    static_assert(0x5E6891 - 0x5E6838 <= 127);
+    *offset = 0x5E6891 - 0x5E6838;
+    const BOOL restored = VirtualProtect(offset, 1, old, &tmp);
+    return FlushInstructionCache(GetCurrentProcess(), offset, 1) && restored;
+}
 
 static void GrowGameHeap()
 {
@@ -278,6 +326,8 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
     return g_prevCrashFilter ? g_prevCrashFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
+#include "TestFolder.inl"
+
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
     switch (reason) {
@@ -288,6 +338,12 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         Startup("BullyDX12.ini read");
         LogInit(GameDirectory() + L"BullyDX12.log", GetConfig().logLevel);
         Startup("log opened");
+        if (!InstallTestFolder()) ExitProcess(83);
+        if (!GuardFullPool()) {
+            BDX_ERROR("Full pool guard failed, stopping before gameplay");
+            ExitProcess(84);
+        }
+        BDX_INFO("Full pool guard active (200 entries)");
         LogGameExe();
         Preflight();
         g_prevCrashFilter = SetUnhandledExceptionFilter(&CrashFilter);

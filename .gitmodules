@@ -10,9 +10,9 @@
 [submodule "external/RTXDI"]
 	path = external/RTXDI
 	url = https://github.com/NVIDIA-RTX/RTXDI-Library.git
-[submodule "external/RTXGI"]
-	path = external/RTXGI
-	url = https://github.com/NVIDIA-RTX/RTXGI.git
 [submodule "external/imgui"]
 	path = external/imgui
 	url = https://github.com/ocornut/imgui.git
+[submodule "external/SHARC"]
+	path = external/SHARC
+	url = https://github.com/NVIDIA-RTX/SHARC.git

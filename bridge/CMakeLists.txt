@@ -46,8 +46,9 @@ set(NRD_EMBEDS_DXBC_SHADERS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${_ext}/NRD" "${CMAKE_CURRENT_BINARY_DIR}/NRD")
 
 set(_shader_headers)
-foreach(_entry CSSharcUpdate CSSharcResolve CSTrace CSVolRestir CSFroxel CSAirIntegrate CSComposite CSExposure CSNoisy)
+foreach(_entry CSSharcUpdate CSSharcResolve CSTrace CSVolRestir CSFroxel CSAirIntegrate CSComposite CSCompositeArc CSExposure CSNoisy)
     set(_h "${CMAKE_CURRENT_BINARY_DIR}/shaders/RTX_${_entry}.h")
+    set(_kernel ${_entry})
     if(_entry STREQUAL "CSSharcUpdate")
         set(_sharc -D SHARC_UPDATE=1 -D SHARC_QUERY=0)
     elseif(_entry STREQUAL "CSSharcResolve")
@@ -57,12 +58,15 @@ foreach(_entry CSSharcUpdate CSSharcResolve CSTrace CSVolRestir CSFroxel CSAirIn
     endif()
     if(_entry STREQUAL "CSTrace")
         list(APPEND _sharc -D RESTIR=1)
+    elseif(_entry STREQUAL "CSCompositeArc")
+        set(_kernel CSComposite)
+        list(APPEND _sharc -D ARC_COMPOSITE=1)
     endif()
     add_custom_command(
         OUTPUT ${_h}
-        COMMAND ${DXC_EXECUTABLE} -nologo -O3 -T cs_6_6 -enable-16bit-types ${_sharc} -E ${_entry} -Vn g_RTX_${_entry} -I "${_ext}/NRD/Shaders" -I "${_ext}/RTXGI/Libraries/Sharc/include" -I "${_ext}/RTXDI/Include" -I "${CMAKE_CURRENT_SOURCE_DIR}" -Fh ${_h} ${CMAKE_CURRENT_SOURCE_DIR}/RTX.hlsl
+        COMMAND ${DXC_EXECUTABLE} -nologo -O3 -T cs_6_6 -enable-16bit-types ${_sharc} -E ${_kernel} -Vn g_RTX_${_entry} -I "${_ext}/NRD/Shaders" -I "${_ext}/SHARC/include" -I "${_ext}/RTXDI/Include" -I "${CMAKE_CURRENT_SOURCE_DIR}" -Fh ${_h} ${CMAKE_CURRENT_SOURCE_DIR}/RTX.hlsl
         MAIN_DEPENDENCY ${CMAKE_CURRENT_SOURCE_DIR}/RTX.hlsl
-        DEPENDS "${_ext}/NRD/Shaders/NRD.hlsli" "${_ext}/RTXGI/Libraries/Sharc/include/SharcCommon.h" ${CMAKE_CURRENT_SOURCE_DIR}/RtxdiBridge.hlsli
+        DEPENDS "${_ext}/NRD/Shaders/NRD.hlsli" "${_ext}/SHARC/include/SharcCommon.h" ${CMAKE_CURRENT_SOURCE_DIR}/RtxdiBridge.hlsli
         COMMENT "dxc cs_6_6 RTX.hlsl:${_entry}"
         VERBATIM)
     list(APPEND _shader_headers ${_h})

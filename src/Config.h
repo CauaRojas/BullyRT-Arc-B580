@@ -14,6 +14,8 @@ struct Config {
     bool              debugLayer         = false;
     bool              gpuBasedValidation = false;
     bool              postProcessing     = true;
+    bool              singleSample       = false;
+    bool              backgroundTest     = false;
 
     bool              dumpShaders        = false;
     bool              overrideShaders    = true;

@@ -1,4 +1,13 @@
 #include "D3D12Context.h"
+#include "Splice.h"
+#include "PipelineCache.h"
+#include "HeapPool.h"
+#include "MemoryGuard.h"
+#include "DeviceRemoved.h"
+#include "GpuTrace.h"
+#include "QueueTrace.h"
+#include "StallWatch.h"
+#include "SpikeTrace.h"
 
 #include <d3d12sdklayers.h>
 
@@ -101,6 +110,7 @@ bool D3D12Context::Initialize(const LUID& luid, const Config& cfg)
         return false;
     }
 
+    removed::Prepare();
     HRESULT hr = E_FAIL;
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
                                         D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -140,9 +150,16 @@ bool D3D12Context::Initialize(const LUID& luid, const Config& cfg)
         m_device.Reset();
         return false;
     }
-    m_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     QueryCaps(adapter.Get());
+    pipelines::Install(m_device.Get());
+
+    static const char* const lab = getenv("ARC_TEST") ? getenv("ARC_SPLICE") : nullptr;
+    static const char* const labThread = getenv("ARC_TEST") ? getenv("ARC_RENDERTHREAD") : nullptr;
+    // Only with the render thread: its hooks keep queries that are polled without a flush from waiting for ever.
+    const bool threaded = labThread ? atoi(labThread) != 0 : GetConfig().GetInt("Renderer", "RenderThread", 0) != 0;
+    queuetrace::Install(m_device.Get(), m_queue.Get(), adapter.Get());
+    if (threaded && (lab ? atoi(lab) != 0 : GetConfig().GetInt("Renderer", "Splice", 0) != 0)) splice::Install(m_device.Get(), m_queue.Get());
 
     static const char* kFL[] = {"11_0", "11_1", "12_0", "12_1", "12_2"};
     const int flIdx = m_caps.featureLevel == D3D_FEATURE_LEVEL_12_2   ? 4
@@ -150,6 +167,10 @@ bool D3D12Context::Initialize(const LUID& luid, const Config& cfg)
                       : m_caps.featureLevel == D3D_FEATURE_LEVEL_12_0 ? 2
                       : m_caps.featureLevel == D3D_FEATURE_LEVEL_11_1 ? 1
                                                                        : 0;
+    removed::Watch(m_device.Get());
+    gputrace::Install(m_device.Get());
+    memoryguard::Install(m_device.Get());
+    heappool::Install(m_device.Get());  // behind Splice, whose own hook of the same call then still sees what is not placed
     BDX_INFO("D3D12 device: %s | FL %s | SM %d.%d | DXR tier %d.%d | Mesh shaders %s | VRS tier %d | VRAM %llu MB",
              Narrow(m_caps.adapterName).c_str(), kFL[flIdx], (m_caps.highestShaderModel >> 4) & 0xF,
              m_caps.highestShaderModel & 0xF, m_caps.raytracingTier / 10, m_caps.raytracingTier % 10,
@@ -225,6 +246,7 @@ HRESULT D3D12Context::Unwrap(IDirect3DResource9* res9, ID3D12Resource** out)
     if (!m_device9On12 || !res9) return E_FAIL;
     const HRESULT hr = m_device9On12->UnwrapUnderlyingResource(res9, m_queue.Get(), IID_PPV_ARGS(out));
     if (FAILED(hr)) BDX_WARN("UnwrapUnderlyingResource failed: %s", HResultName(hr));
+    else gputrace::Add(gputrace::Count::Unwrapped);
     return hr;
 }
 
@@ -232,25 +254,37 @@ HRESULT D3D12Context::Return(IDirect3DResource9* res9)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_device9On12 || !res9) return E_FAIL;
-    UINT64       value = Signal();
+    // Execute signals after every list, so the last value already covers what was done with the resource.
+    UINT64       value = m_lastSignaled ? m_lastSignaled : Signal();
     ID3D12Fence* fence = m_fence.Get();
     const HRESULT hr   = m_device9On12->ReturnUnderlyingResource(res9, 1, &value, &fence);
     if (FAILED(hr)) BDX_WARN("ReturnUnderlyingResource failed: %s", HResultName(hr));
     return hr;
 }
 
-ID3D12GraphicsCommandList* D3D12Context::BeginCommandList()
+ID3D12GraphicsCommandList* D3D12Context::BeginCommandList(const char* who)
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_device) return nullptr;
 
     const uint64_t completed = m_fence->GetCompletedValue();
-    PooledList*    slot      = nullptr;
-    for (auto& l : m_lists) {
-        if (!l.open && l.fenceValue <= completed) { slot = &l; break; }
+    for (size_t i = 0; i < m_lists.size();) {
+        PooledList& l = m_lists[i];
+        if (l.open || l.fenceValue > completed) { ++i; continue; }
+        HRESULT hr = l.allocator->Reset();
+        if (SUCCEEDED(hr)) hr = l.list->Reset(l.allocator.Get(), nullptr);
+        if (SUCCEEDED(hr)) {
+            l.open  = true;
+            l.trace = gputrace::Begin(l.list.Get(), who);
+            return l.list.Get();
+        }
+        // Recording into it all the same would hand the GPU commands that are being overwritten.
+        BDX_ERROR("A command list could not be used again: %s", HResultName(hr));
+        removed::Failed("resetting a command list", hr);
+        m_lists.erase(m_lists.begin() + i);
     }
 
-    if (!slot) {
+    {
         PooledList nl;
         if (FAILED(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&nl.allocator))))
             return nullptr;
@@ -258,15 +292,13 @@ ID3D12GraphicsCommandList* D3D12Context::BeginCommandList()
                                                IID_PPV_ARGS(&nl.list))))
             return nullptr;
         nl.list->SetName(L"BullyDX12 Command List");
-        nl.open = true;
+        splice::Own(nl.list.Get());
+        nl.open  = true;
+        nl.trace = gputrace::Begin(nl.list.Get(), who);
         m_lists.push_back(std::move(nl));
         return m_lists.back().list.Get();
     }
 
-    slot->allocator->Reset();
-    slot->list->Reset(slot->allocator.Get(), nullptr);
-    slot->open = true;
-    return slot->list.Get();
 }
 
 uint64_t D3D12Context::Execute(ID3D12GraphicsCommandList* list)
@@ -275,16 +307,19 @@ uint64_t D3D12Context::Execute(ID3D12GraphicsCommandList* list)
     for (auto& l : m_lists) {
         if (l.list.Get() != list) continue;
         if (!l.open) break;
+        gputrace::End(list, l.trace);
         const HRESULT hr = list->Close();
         l.open = false;
         if (FAILED(hr)) {
             BDX_ERROR("ID3D12GraphicsCommandList::Close failed: %s (invalid commands recorded?)", HResultName(hr));
+            removed::Failed("closing a command list", hr);
             m_lists.erase(m_lists.begin() + (&l - m_lists.data()));
             return 0;
         }
         ID3D12CommandList* lists[] = {list};
         m_queue->ExecuteCommandLists(1, lists);
         l.fenceValue = Signal();
+        gputrace::Run(l.trace, l.fenceValue);
         return l.fenceValue;
     }
     BDX_ERROR("ExecuteCommandList called with a list that was not obtained from BeginCommandList");
@@ -295,25 +330,45 @@ uint64_t D3D12Context::Signal()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     const uint64_t v = m_nextFenceValue++;
-    m_queue->Signal(m_fence.Get(), v);
+    const HRESULT hr = m_queue->Signal(m_fence.Get(), v);
+    if (FAILED(hr)) removed::Failed("signalling the fence", hr);
     m_lastSignaled = v;
     return v;
 }
 
+uint64_t D3D12Context::SignaledValue()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    return m_lastSignaled;
+}
+
 uint64_t D3D12Context::CompletedValue() const { return m_fence ? m_fence->GetCompletedValue() : 0; }
 
-void D3D12Context::Wait(uint64_t value)
+// Only the fence itself says that the GPU is there. The event is this wait's own: one shared by all waits stays signalled when a
+// wait gives up before it, and then ends the next wait at once.
+bool D3D12Context::Wait(uint64_t value)
 {
-    if (!m_fence || m_fence->GetCompletedValue() >= value) return;
-    m_fence->SetEventOnCompletion(value, m_fenceEvent);
-    WaitForSingleObject(m_fenceEvent, 5000);
+    constexpr ULONGLONG kPatience = 30000;
+    if (!m_fence || m_fence->GetCompletedValue() >= value) return true;
+    const HANDLE    reached = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HRESULT   hr      = reached ? m_fence->SetEventOnCompletion(value, reached) : E_OUTOFMEMORY;
+    const ULONGLONG start   = GetTickCount64();
+    bool            done = false, told = false;
+    while (!done && GetTickCount64() - start < kPatience) {
+        if (SUCCEEDED(hr)) WaitForSingleObject(reached, 100);
+        else Sleep(1);
+        done = m_fence->GetCompletedValue() >= value;
+        if (!done && !told && GetTickCount64() - start >= 5000) {
+            told = true;
+            BDX_WARN("The GPU has not reached fence value %llu after 5 s, still waiting", static_cast<unsigned long long>(value));
+        }
+    }
+    if (done && reached) CloseHandle(reached);  // otherwise the fence may still set it
+    if (!done) BDX_ERROR("The GPU did not reach fence value %llu in %llu s", static_cast<unsigned long long>(value), kPatience / 1000);
+    return done;
 }
 
-void D3D12Context::WaitIdle()
-{
-    if (!m_queue) return;
-    Wait(Signal());
-}
+bool D3D12Context::WaitIdle() { return !m_queue || Wait(Signal()); }
 
 void D3D12Context::DeferredRelease(IUnknown* obj)
 {
@@ -321,7 +376,8 @@ void D3D12Context::DeferredRelease(IUnknown* obj)
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     Deferred d;
     d.object     = obj;
-    d.fenceValue = m_lastSignaled + 1;
+    d.posted     = splice::Posted();
+    d.fenceValue = splice::Served(d.posted) ? m_lastSignaled + 1 : 0;
     obj->Release();
     m_deferred.push_back(std::move(d));
 }
@@ -330,24 +386,35 @@ void D3D12Context::CollectGarbage()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_fence) return;
-    if (!m_deferred.empty() && m_deferred.back().fenceValue > m_lastSignaled) Signal();
+    for (Deferred& d : m_deferred) if (!d.fenceValue && splice::Served(d.posted)) d.fenceValue = m_lastSignaled + 1;
+    for (const Deferred& d : m_deferred) if (d.fenceValue > m_lastSignaled) { Signal(); break; }
     const uint64_t done = m_fence->GetCompletedValue();
-    while (!m_deferred.empty() && m_deferred.front().fenceValue <= done) m_deferred.pop_front();
+    while (!m_deferred.empty() && m_deferred.front().fenceValue && m_deferred.front().fenceValue <= done) m_deferred.pop_front();
 }
 
 void D3D12Context::Shutdown()
 {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (m_queue && m_fence) WaitIdle();
+    const bool idle = !m_queue || !m_fence || WaitIdle();
+    removed::Stop();
+    queuetrace::Shutdown();
+    splice::Shutdown();
+    pipelines::Shutdown();
+    heappool::Shutdown();
+    memoryguard::Shutdown();
+    stallwatch::Shutdown();
+    spike::Shutdown();
+    if (idle) {
+        gputrace::Shutdown();
+    } else {  // the GPU may still use them: better lost than freed
+        for (Deferred& d : m_deferred) d.object.Detach();
+        for (PooledList& l : m_lists) { l.allocator.Detach(); l.list.Detach(); }
+    }
     m_deferred.clear();
     m_lists.clear();
     m_device9On12.Reset();
     m_fence.Reset();
     m_queue.Reset();
-    if (m_fenceEvent) {
-        CloseHandle(m_fenceEvent);
-        m_fenceEvent = nullptr;
-    }
     m_device.Reset();
 }
 

@@ -120,6 +120,7 @@ cbuffer Frame : register(b0)
     float4 FixCol[768];
     uint4  FixCells[256];
     uint4  FixList[1024];
+    float4 OriginalGrade;
 };
 
 #define OPT_REFLECTIONS ((RtOptions & 1u) != 0)
@@ -891,7 +892,7 @@ void CSSharcUpdate(uint3 id : SV_DispatchThreadID)
         const float3 n = h.N;
         h = TraceLayered(o, dir, 60.0, n);
         if (h.t >= NRD_FP16_MAX) {
-            SharcUpdateMiss(sharc, state, asfloat(Expo.Load(52)) > 0.5 ? float3(0, 0, 0) : Sky(dir));
+            SharcUpdateMiss(sharc, state, Sky(dir) * (asfloat(Expo.Load(52)) > 0.5 ? (h.glass ? PortalInfo.w : 0.0) : 1.0));
             return;
         }
         p = o + dir * h.t + h.N * 0.03;
@@ -1261,6 +1262,28 @@ bool MovedObject(float3 wp, bool character, inout float3 wasAt)
 #include "RtxdiBridge.hlsli"
 #endif
 
+// Short visibility cone against the animated BLAS only. A fixed pattern
+// avoids shimmer on stationary feet. Fade out before distant geometry.
+float ActorContact(float3 p, float3 ng, float dist)
+{
+    if (!OPT_LOCAL || ng.z < 0.65 || dist >= 12.0) return 1.0;
+    float blocked = 0;
+    [loop] for (int i = 0; i < 4; ++i) {
+        float2 xy = float2((i & 1) ? 0.32 : -0.32, (i & 2) ? 0.32 : -0.32);
+        RayDesc ray;
+        ray.Origin = p + ng * 0.009;
+        ray.Direction = normalize(float3(xy, 1));
+        ray.TMin = 0.002;
+        ray.TMax = 1.55;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+        q.TraceRayInline(Scene, RAY_FLAG_NONE, 0x02, ray);
+        q.Proceed();
+        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            blocked += 1.0 - smoothstep(0.05, ray.TMax, q.CommittedRayT());
+    }
+    return 1.0 - min(0.82, 0.32 * blocked) * (1.0 - smoothstep(7.0, 12.0, dist));
+}
+
 [numthreads(8, 8, 1)]
 void CSTrace(uint3 id : SV_DispatchThreadID)
 {
@@ -1320,7 +1343,7 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
     const float  matClass = GAlbedo[src].a;
     float ngBest;
     const float3 Ng = ((matClass > 0.42 && matClass < 0.75) || character) ? N : CornerNormal(src, P, V, N, ngBest);
-    if (character) gRayMask = 0x01;
+    gRayMask = 0xFF; // Direct sun can be blocked by the character itself.
     float3 origin = P + Ng * (0.02 + dist * 0.0015) + V * (0.02 + dist * 0.002);
     uint   seed   = Hash(px.x * 1973u + px.y * 9277u + ((character && !RR_ACTIVE) ? 0u : (asuint(ProjParams.w) % max((uint)Osd.z, 1u)) * 26699u));
     float3 T, B;
@@ -1357,6 +1380,8 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
 #endif
         static const float3 kProbe[8] = {float3(0, 0, 1), float3(0, 0, -1), float3(0.894, 0, 0.447), float3(-0.894, 0, 0.447),
                                          float3(0, 0.894, 0.447), float3(0, -0.894, 0.447), float3(0.632, 0.632, -0.447), float3(-0.632, -0.632, -0.447)};
+        // Keep indirect probes outside the character, including secondary hits.
+        if (character) gRayMask = 0x01;
         float weightSum = 0;
         const float secondBounce = OPT_LIGHTING == 1 ? 0.0 : (OPT_LIGHTING == 2 ? 0.5 : 1.0);
         float3 radSum = 0;
@@ -1433,12 +1458,20 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
             const float ceilingLum = kFireflyCeiling;
             if (indLum > ceilingLum) ind *= ceilingLum / indLum;
         }
-        rad += ind + directHere;
+        // Reuse the diffuse ray for short-range occlusion at wall/floor seams
+        // and under furniture. Leave the direct sun and emissive surfaces alone.
+        float nearBlock = 0.0;
+        if (OPT_LOCAL && !character && isHit && AoInfo.x > 0.0)
+            nearBlock = 0.52 * saturate(AoInfo.y) * (1.0 - smoothstep(0.06, AoInfo.x * 0.65, hit.t));
+        rad += ind * (1.0 - nearBlock) + directHere;
         radSum += (character ? min(rad, 1.5) : rad) * sampleWeight;
         weightSum += sampleWeight;
         if (giS == 0 && isHit) firstHit = hit.t;
         }
-        const float3 bounced = radSum / max(weightSum, 1e-3);
+        gRayMask = 0xFF; // Include sleeves, head and other actors in lamp visibility.
+        float contact = 1.0;
+        if (!character && giSamples > 0) contact = ActorContact(P, Ng, dist);
+        const float3 bounced = contact * radSum / max(weightSum, 1e-3);
         const float  bouncedLum = dot(bounced, float3(0.3, 0.6, 0.1));
         OutDiff[px] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(Valid(max(lerp(bouncedLum.xxx, bounced, Bounce.x > 0.0 ? Bounce.x : 1.0), 0.0) + (character ? float3(0, 0, 0) : FixtureGlowAt(origin)) + (character && OPT_LIGHTING != 0 ? CharacterLamps(origin, N) + CharacterFixtures(origin, N) : float3(0, 0, 0))), REBLUR_FrontEnd_GetNormHitDist(firstHit, viewZ, HitDistParams, 1.0), true);
     }
@@ -1614,6 +1647,18 @@ void UpsampleLight(uint2 px, float3 P, float3 N, float dist, float tolScale, out
     }
 }
 
+// Use the game's pre-RT color at this pixel as a chroma reference.
+// Keep traced luminance and avoid boosting noise in nearly black references.
+float3 MatchGameColor(float3 rt, float3 game)
+{
+    const float3 weights = float3(0.299, 0.587, 0.114);
+    float y = dot(rt, weights);
+    float refY = dot(game, weights);
+    float3 target = game * (y / max(refY, 0.025));
+    float strength = saturate(OriginalGrade.x) * smoothstep(0.025, 0.10, refY);
+    return lerp(rt, target, strength);
+}
+
 [numthreads(8, 8, 1)]
 void CSComposite(uint3 id : SV_DispatchThreadID)
 {
@@ -1701,7 +1746,7 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
             const float kShoulderS = 0.7;
             noSurface = lerp(noSurface, kShoulderS + (1.0 - kShoulderS) * (1.0 - exp(-(noSurface - kShoulderS) / (1.0 - kShoulderS))), step(kShoulderS, noSurface));
         }
-        OutFinal[px] = float4(noSurface, scene.a);
+        OutFinal[px] = float4(MatchGameColor(noSurface, scene.rgb), scene.a);
         return;
     }
     if (d >= 0.99999 || d <= 0.0) {
@@ -1722,6 +1767,9 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
     float3 indRaw, spec;
     UpsampleLight(px, P, N, distance(CameraPos.xyz, P), character ? 6.0 : 1.0, shadow, indRaw, spec);
     if (character) { indRaw = CharacterLight(px, indRaw); spec = 0; }
+    // The Arc path uses the edge-aware SIGMA result above. Keeping the ray
+    // query out of this shader also avoids its register cost on every pixel.
+#ifndef ARC_COMPOSITE
     if (OPT_SUN && RtScale > 1 && !character && dot(N, SunDir.xyz) > 0.0 && shadow > 0.02 && shadow < 0.98) {
         gRayMin = 0.0005;
         gRayMask = 0xFF;
@@ -1741,6 +1789,7 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
             }
         shadow = visible;
     }
+#endif
     float3 direct = 0;
     if (shadow > 0.001 && !(GAlbedo[src].a > 0.398 && GAlbedo[src].a < 0.42)) direct = SunColor.rgb * saturate(dot(N, SunDir.xyz)) * shadow * CloudShadow(P);
     const float3 ind    = indRaw * Strength.z;
@@ -1779,16 +1828,27 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
         const float  overMax = max(overlay.r, max(overlay.g, overlay.b));
         const float  overSat = overMax > 1e-3 ? (overMax - min(overlay.r, min(overlay.g, overlay.b))) / overMax : 0.0;
         const bool   glossy  = N.z > 0.85 || rough <= 0.46;
-        const float  overKeep = smoothstep(0.5, 0.8, overSat);
+        // Unclassified floor effects (including the school entrance) can be
+        // drawn without a material tag. Keep only strong chromatic additions,
+        // never the original shaded floor or a neutral shadow difference.
+        const float floorGlow = smoothstep(0.80, 0.93, N.z) * smoothstep(0.045, 0.15, overMax)
+                              * smoothstep(0.45, 0.75, overSat);
         const float  drawMark = GAlbedo[src].a;
-        const float3 extra = (drawMark > 0.90 && drawMark < 0.91) ? overlay : float3(0, 0, 0);
+        const float3 extra = overlay * ((drawMark > 0.90 && drawMark < 0.91) ? 1.0 : floorGlow);
         const bool  flatFloor = N.z > 0.85 && GOpaque[src].a >= 0.4;
         const float cover = (flatFloor || leaf > 0.5) ? 1.0 : smoothstep(0.3, 0.6, GOpaque[src].a);
         const float  matA = GAlbedo[src].a;
         const float  emit = (matA > 0.04 && matA < 0.394) ? (matA - 0.05) / 0.35 * 255.0 / 8.0 : 0.0;
         const float3 lightHere = min(rayLight, 4.0);
         const float3 rayImage  = albedo * lightHere;
-        if (((px.x | px.y) & 3) == 0 && emit <= 0.0 && cover > 0.5 && all(isfinite(rayImage))) {
+        // At 1080p the sparse grid still samples up to 8,160 pixels. This
+        // reduces contention on the shared exposure counters by 16x.
+#ifdef ARC_COMPOSITE
+        const uint meterMask = 15u;
+#else
+        const uint meterMask = 3u;
+#endif
+        if (((px.x | px.y) & meterMask) == 0 && emit <= 0.0 && cover > 0.5 && all(isfinite(rayImage))) {
             uint prev;
             const uint3 tgt = (uint3)(saturate(opaque) * 255.0);
             const uint3 ray = (uint3)(min(rayImage, 4.0) * 255.0);
@@ -1833,7 +1893,7 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
         }
         const float3 fringe = scene.rgb * clamp(dot(lightHere * gain, float3(0.3, 0.6, 0.1)), 0.05, 1.2) + airHere;
         gDebug9 = float3(cover, GOpaque[src].a, dot(c, float3(0.3, 0.6, 0.1)));
-        OutFinal[px] = float4(DistanceFog(lerp(fringe, c, cover), P, farShaft), scene.a);
+        OutFinal[px] = float4(MatchGameColor(DistanceFog(lerp(fringe, c, cover), P, farShaft), scene.rgb), scene.a);
     }
 
     if (DebugMode != 0) {

@@ -32,6 +32,9 @@ bool SetLampHours(float onHour, float offHour, const std::function<void(const st
 
 bool InjectForTest(const char* spec);
 
+// The game's frame is complete: on the thread that runs the game.
+void FlipFrame();
+// Makes the lamps of the last complete frame, before the game completes another one.
 void EndFrame();
 const std::vector<Lamp>& Lamps();
 Stats LastStats();

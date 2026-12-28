@@ -48,6 +48,20 @@ add_library(BullyDX12 SHARED
     src/ExtensionManager.cpp
     src/ShaderOverride.cpp
     src/FramePipeline.cpp
+    src/Splice.cpp
+    src/Presenter.cpp
+    src/PipelineCache.cpp
+    src/MemoryGuard.cpp
+    src/HeapPool.cpp
+    src/DeviceRemoved.cpp
+    src/GpuTrace.cpp
+    src/QueueTrace.cpp
+    src/Pace.cpp
+    src/StallWatch.cpp
+    src/SpikeTrace.cpp
+    src/HangTrace.cpp
+    src/Limiter.cpp
+    src/InlineWorld.cpp
     src/Display.cpp
     src/Telemetry.cpp
     src/Proxy/Direct3D9Proxy.cpp
@@ -59,7 +73,7 @@ target_include_directories(BullyDX12 PUBLIC include)
 target_compile_definitions(BullyDX12 PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(BullyDX12 PRIVATE ${BDX12_COMMON_FLAGS} /EHsc)
 target_link_libraries(BullyDX12 PRIVATE d3d12 dxgi dxguid)
-target_link_options(BullyDX12 PRIVATE /SAFESEH:NO /ENTRY:BDX_EntryPoint@12)
+target_link_options(BullyDX12 PRIVATE /SAFESEH:NO /ENTRY:BDX_EntryPoint@12 /MAP)
 
 add_subdirectory(extensions/PostFX)
 add_subdirectory(extensions/RaytracingFoundation)

@@ -7,7 +7,7 @@ namespace {
 
 enum : uint32_t {
     OP_LRP = 18, OP_MAX = 11, OP_MOV = 1, OP_ADD = 2, OP_MAD = 4, OP_MUL = 5, OP_RCP = 6, OP_DP3 = 8, OP_DP4 = 9, OP_CALL = 25, OP_CALLNZ = 26,
-    OP_LABEL = 30, OP_DCL = 31, OP_NRM = 36, OP_TEX = 66, OP_DEF = 81, OP_DEFI = 82, OP_DEFB = 83,
+    OP_LABEL = 30, OP_DCL = 31, OP_NRM = 36, OP_CMP = 88, OP_TEX = 66, OP_DEF = 81, OP_DEFI = 82, OP_DEFB = 83,
     OP_COMMENT = 0xFFFE, OP_END = 0xFFFF
 };
 enum : uint32_t {
@@ -222,7 +222,8 @@ std::vector<DWORD> PatchPixelShader(const DWORD* code, const PsPatchOptions& o)
     e.I4(OP_MAD, Dst(RT_COLOROUT, 1, 0x7), Src(RT_TEMP, tN, SWZ_XYZW), Src(RT_CONST, C, SWZ_XXXX), Src(RT_CONST, C, SWZ_XXXX));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 1, 0x8), Src(RT_CONST, C + 1, SWZ_XXXX));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 2, 0x7), Src(RT_TEMP, tAlb, SWZ_XYZW));
-    e.I2(OP_MOV, Dst(RT_COLOROUT, 2, 0x8), Src(RT_CONST, C + 1, SWZ_YYYY));
+    e.I3(OP_ADD, Dst(RT_TEMP, tN, 0x8), Src(RT_CONST, C, SWZ_YYYY), Src(RT_TEMP, tColor, SWZ_WWWW, MOD_NEG));
+    e.I4(OP_CMP, Dst(RT_COLOROUT, 2, 0x8), Src(RT_TEMP, tN, SWZ_WWWW), Src(RT_CONST, C, SWZ_ZZZZ), Src(RT_CONST, C, SWZ_WWWW));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 3, 0x7), Src(RT_TEMP, tColor, SWZ_XYZW));
     e.I3(OP_MAX, Dst(RT_TEMP, tN, 0x8), Src(RT_TEMP, tAlb, SWZ_WWWW), Src(RT_CONST, C + 1, SWZ_WWWW));
     e.I4(OP_LRP, Dst(RT_COLOROUT, 3, 0x8), Src(RT_CONST, C + 1, SWZ_ZZZZ), Src(RT_TEMP, tColor, SWZ_WWWW), Src(RT_TEMP, tN, SWZ_WWWW));
@@ -241,7 +242,7 @@ std::vector<DWORD> MirrorPixelShader(uint32_t C)
     e.I4(OP_MAD, Dst(RT_COLOROUT, 1, 0x7), Src(RT_TEMP, 0, SWZ_XYZW), Src(RT_CONST, C, SWZ_XXXX), Src(RT_CONST, C, SWZ_XXXX));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 1, 0x8), Src(RT_CONST, C + 1, SWZ_XXXX));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 2, 0x7), Src(RT_CONST, C + 1, SWZ_WWWW));
-    e.I2(OP_MOV, Dst(RT_COLOROUT, 2, 0x8), Src(RT_CONST, C + 1, SWZ_YYYY));
+    e.I2(OP_MOV, Dst(RT_COLOROUT, 2, 0x8), Src(RT_CONST, C, SWZ_WWWW));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 3, 0x7), Src(RT_CONST, C, SWZ_XXXX));
     e.I2(OP_MOV, Dst(RT_COLOROUT, 3, 0x8), Src(RT_CONST, C + 1, SWZ_WWWW));
     r.push_back(0x0000FFFF);

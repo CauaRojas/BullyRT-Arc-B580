@@ -1,5 +1,8 @@
 #pragma once
 #include "../Common.h"
+#include "BufferUse.h"
+
+#include <atomic>
 
 namespace bdx12 {
 
@@ -10,8 +13,26 @@ public:
     Device9Proxy(IDirect3DDevice9* real, Direct3D9Proxy* d3d, const D3DPRESENT_PARAMETERS* pp, HWND focus,
                  UINT adapter, D3DDEVTYPE type);
 
+    // What the game gets: the proxy itself, or with a render thread a device that records for it.
+    static IDirect3DDevice9* GameDevice(Device9Proxy* device, bool renderThread);
+    static IDirect3DDevice9* RecordingDevice();
+    static void              RunInOrder(void (*function)(void*), void* context);
+
     IDirect3DDevice9* Real() const { return m_real; }
-    void MarkStateDirty() { m_stateDirty = true; }
+    // A state block was applied: the device, not the shadow, knows what is bound.
+    void MarkStateDirty()
+    {
+        m_stateDirty = true;
+        m_vsSet = m_psSet = false;
+        ForgetDeviceState();
+    }
+
+    HRESULT IssueDraw(const DrawCallInfo& draw, const DrawReplacement* replacement);
+    // Afterwards the device holds exactly what the game set: its shaders, its constants, no extra targets.
+    void    RestoreGameState();
+    // Render thread: whether bytes of a buffer were left alone by every draw that can still be under way.
+    void    TrackUse() { m_trackUse = true; }
+    bool    Quiet(const void* buffer, UINT offset, UINT size) const { return m_trackUse && m_use.Quiet(buffer, offset, size ? offset + size : UINT32_MAX); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObj) override;
     ULONG   STDMETHODCALLTYPE AddRef() override;
@@ -161,9 +182,86 @@ private:
     DeviceInfo MakeDeviceInfo() const;
     void       ResetShadow();
     void       RefreshShadowFromDevice();
+    void       RefreshDeclaration();
     DrawResult NotifyDraw(DrawKind kind, D3DPRIMITIVETYPE type, INT baseVertex, UINT minVertex, UINT numVertices,
                           UINT start, UINT primCount);
     void       OnDeviceGoingAway();
+    void       NoteUse(int64_t firstVertex, UINT vertices, bool indexed);
+
+    // What the real device is known to hold, so that a call that changes nothing never reaches the runtime. An entry
+    // counts only while its stamp equals the current epoch; one increment forgets everything.
+    // Render states, sampler states and shader constants wait for the next draw that is really issued: m_s and m_sampler
+    // hold what the game wants, m_known what the device has, and the dirty bits where the two may differ. The stamps of
+    // the constants mean that m_s has the register's value, sent or not. Objects are bound at once: keeping a pending
+    // one alive costs as much as binding it.
+    struct Known {
+        DWORD                        renderValue[256] = {};
+        uint32_t                     renderState[256] = {};
+        uint32_t                     samplerStamp[16][14] = {};
+        DWORD                        sampler[16][14] = {};
+        uint32_t                     stageStamp[8][33] = {};
+        DWORD                        stage[8][33] = {};
+        uint32_t                     vsConst[256] = {};
+        uint32_t                     psConst[224] = {};
+        uint32_t                     transform[3] = {};
+        uint32_t                     viewport = 0;
+        uint32_t                     fvf = 0;
+        // Bound objects also expire when any object is created: a new one may live at the address of a freed one.
+        uint32_t                     textureStamp[16] = {};
+        IDirect3DBaseTexture9*       texture[16] = {};
+        uint32_t                     stream[4] = {};
+        uint32_t                     indices = 0;
+        uint32_t                     decl = 0;
+    };
+    // Registers waiting to be sent, all of them inside [low, high).
+    struct DirtyRegisters {
+        uint32_t bits[8] = {};
+        UINT     low = 256, high = 0;
+        void Mark(UINT start, UINT count)
+        {
+            if (!count) return;
+            low  = std::min(low, start);
+            high = std::max(high, start + count);
+            for (UINT i = start; i < start + count; ++i) bits[i >> 5] |= 1u << (i & 31);
+        }
+    };
+    struct HashEntry { IUnknown* shader = nullptr; uint64_t hash = 0; };
+    struct Counters {
+        uint64_t frames = 0, draws = 0, replaced = 0;
+        uint64_t sent[8] = {}, same[8] = {};  // same: calls that never reached the device
+    };
+    enum Call { kCallRender, kCallSampler, kCallStage, kCallTexture, kCallGeometry, kCallTransform, kCallConstants, kCallShader };
+
+    template <typename T>
+    HRESULT    Created(HRESULT hr, T** object)
+    {
+        if (FAILED(hr) || !object || !*object) return hr;
+        m_created.fetch_add(1, std::memory_order_release);
+        if (m_renderThread && GetCurrentThreadId() != m_renderThread) m_createdElsewhere.fetch_add(1, std::memory_order_relaxed);
+        return hr;
+    }
+    void       ForgetDeviceState();
+    uint32_t   ObjectEpoch();
+    bool       Same(Call call, bool same) { ++(same ? m_count.same : m_count.sent)[call]; return same; }
+    uint64_t   HashOf(IUnknown* shader);
+    HRESULT    BindVertexShader(IDirect3DVertexShader9* shader);
+    HRESULT    BindPixelShader(IDirect3DPixelShader9* shader);
+    void       BindGameShaders();
+    HRESULT    SendRenderState(UINT state, DWORD value);
+    HRESULT    ApplyOverrides(const RenderStateOverride* states, UINT count);
+    void       FlushRenderStates();
+    void       FlushSamplers();
+    void       FlushVertexConstants();
+    void       FlushPixelConstants();
+    void       FlushState();
+    void       DropPendingState();
+    void       NoteSendFailure(const char* what, HRESULT hr);
+    HRESULT    BindExtraTargets(IDirect3DSurface9* const targets[3]);
+    void       ReleaseExtraTargets();
+    HRESULT    SetOverlay(UINT start, const float* data, UINT count);
+    void       RemoveOverlay();
+    void       ReleaseShaderHolds();
+    void       ReportCounters();
 
     IDirect3DDevice9*     m_real;
     Direct3D9Proxy*       m_d3d;
@@ -174,7 +272,45 @@ private:
     volatile LONG         m_refs = 1;
     bool                  m_inStateBlockRecord = false;
     bool                  m_stateDirty = false;
+    bool                  m_declDirty = false;
     Shadow                m_s;
+    BufferUse             m_use;
+    bool                  m_trackUse = false;
+    bool                  m_hiddenStreams = false;  // the game binds buffers that m_s does not show
+
+    Known                 m_known;
+    DWORD                 m_sampler[16][14] = {};
+    uint32_t              m_renderDirty[8] = {};
+    uint16_t              m_samplerDirty[16] = {};
+    uint32_t              m_samplersDirty = 0;  // one bit per sampler with a bit set above
+    DirtyRegisters        m_vsDirty;
+    DirtyRegisters        m_psDirty;
+    uint32_t              m_sendFailures = 0;
+    uint32_t              m_epoch = 1;
+    uint32_t              m_objectEpoch = 1;
+    uint32_t              m_createdSeen = 0;
+    std::atomic<uint32_t> m_created{0};  // other threads may load resources
+    std::atomic<uint32_t> m_createdElsewhere{0};
+    std::atomic<DWORD>    m_renderThread{0};
+
+    // The game's shaders are bound when a draw needs them, not when it sets them: most draws are issued with a patched
+    // pair instead. The references keep them alive in between, as the device would have.
+    ComPtr<IDirect3DVertexShader9> m_vsHold;
+    ComPtr<IDirect3DPixelShader9>  m_psHold;
+    bool                    m_vsPending = false, m_psPending = false;  // the device does not hold the game's shader yet
+    bool                    m_vsSet = false, m_psSet = false;          // m_s.vs / m_s.ps is what the game last set
+    IDirect3DVertexShader9* m_boundVs = nullptr;
+    IDirect3DPixelShader9*  m_boundPs = nullptr;
+    bool                    m_boundVsKnown = false, m_boundPsKnown = false;
+
+    static constexpr UINT kMaxOverlay = 4;
+    float                 m_overlay[kMaxOverlay * 4] = {};
+    UINT                  m_overlayStart = 0, m_overlayCount = 0;
+    IDirect3DSurface9*    m_extra[3] = {};  // the device holds the references while they are bound
+
+    HashEntry             m_hashes[256];
+    uint32_t              m_hashVersion = 0;
+    Counters              m_count;
 };
 
 }

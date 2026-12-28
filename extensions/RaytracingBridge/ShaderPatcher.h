@@ -37,6 +37,9 @@ struct PsPatchOptions {
     int      albedoSampler = -1;
     uint32_t nrmUsage = kNormalUsageIndex;
 };
+// c[base]   = 0.5, alpha threshold, 0, material class: together, because an instruction may read one constant register
+// c[base+1] = roughness, unused, keep blended alpha, minimum coverage
+// The class goes to oC2.a where the shader's alpha is above the threshold, 0 elsewhere. A negative threshold means everywhere.
 std::vector<DWORD> PatchPixelShader(const DWORD* code, const PsPatchOptions& opt);
 
 std::vector<DWORD> MirrorPixelShader(uint32_t constBase);

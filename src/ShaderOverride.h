@@ -1,6 +1,7 @@
 #pragma once
 #include "Common.h"
 
+#include <atomic>
 #include <unordered_map>
 #include <memory>
 #include <string>
@@ -19,6 +20,8 @@ public:
     void     Register(IUnknown* shader, uint64_t hash);
     void     Unregister(IUnknown* shader);
     uint64_t HashOf(IUnknown* shader) const;
+    // Changes whenever a shader address may mean another shader. Lets callers keep HashOf results without the lock.
+    uint32_t Version() const { return m_version.load(std::memory_order_acquire); }
 
     struct Constant {
         std::string name;
@@ -34,6 +37,7 @@ public:
 
 private:
     mutable std::mutex                                          m_mutex;
+    std::atomic<uint32_t>                                       m_version{1};
     std::unordered_map<IUnknown*, uint64_t>                     m_hashes;
     std::unordered_map<uint64_t, std::unique_ptr<DWORD[]>>      m_fileOverrides;
     std::unordered_map<uint64_t, bool>                          m_dumped;

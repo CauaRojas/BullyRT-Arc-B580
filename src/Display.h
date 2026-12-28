@@ -9,6 +9,7 @@ public:
 
     void LoadConfig();
     bool Borderless() const { return m_borderless; }
+    bool VSync() const { return m_vsync; }
 
     void InstallModeChangeHooks();
 

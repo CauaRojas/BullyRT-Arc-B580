@@ -173,12 +173,14 @@ void ShaderRegistry::Register(IUnknown* shader, uint64_t hash)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_hashes[shader] = hash;
+    m_version.fetch_add(1, std::memory_order_release);
 }
 
 void ShaderRegistry::Unregister(IUnknown* shader)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_hashes.erase(shader);
+    m_version.fetch_add(1, std::memory_order_release);
 }
 
 uint64_t ShaderRegistry::HashOf(IUnknown* shader) const
@@ -193,6 +195,7 @@ void ShaderRegistry::Clear()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_hashes.clear();
+    m_version.fetch_add(1, std::memory_order_release);
 }
 
 }

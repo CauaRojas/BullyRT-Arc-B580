@@ -125,20 +125,32 @@ void Apply(int scale, const std::function<void(const std::string&)>& log)
     log(line);
 }
 
+// Free slots have the top bit set. Asking Windows about these addresses first walks the whole region they lie in: some ten
+// milliseconds for all pools together, in the middle of a frame. Reading them guarded costs microseconds.
+static bool Count(uintptr_t global, uint32_t& used, uint32_t& cap)
+{
+    __try {
+        const uintptr_t pool = *reinterpret_cast<const volatile uint32_t*>(global);
+        if (!pool) return false;
+        const uintptr_t flags = *reinterpret_cast<const volatile uint32_t*>(pool + 4);
+        cap = *reinterpret_cast<const volatile uint32_t*>(pool + 8);
+        if (!flags || !cap || cap > 100000) return false;
+        used = 0;
+        const uint8_t* f = reinterpret_cast<const uint8_t*>(flags);
+        for (uint32_t k = 0; k < cap; ++k) used += (f[k] & 0x80) ? 0u : 1u;
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;  // no pool there (yet): left out of the report, as before
+    }
+}
+
 void Report(const std::function<void(const std::string&)>& log)
 {
     std::string line = "pools in use:", warn;
     for (int i = 0; i <= kPoolCount; ++i) {
         const PoolDef& p = i < kPoolCount ? kPools[i] : kWorld0;
-        if (!Readable(p.global, 4)) continue;
-        const uintptr_t pool = *reinterpret_cast<const uint32_t*>(p.global);
-        if (!pool || !Readable(pool, 0x1C)) continue;
-        const uintptr_t flags = *reinterpret_cast<const uint32_t*>(pool + 4);
-        const uint32_t  cap   = *reinterpret_cast<const uint32_t*>(pool + 8);
-        if (!flags || !cap || cap > 100000 || !Readable(flags, cap)) continue;
-        uint32_t used = 0;
-        const uint8_t* f = reinterpret_cast<const uint8_t*>(flags);
-        for (uint32_t k = 0; k < cap; ++k) used += (f[k] & 0x80) ? 0u : 1u;
+        uint32_t used = 0, cap = 0;
+        if (!Count(p.global, used, cap)) continue;
         g_peak[i] = std::max(g_peak[i], used);
         char part[80];
         snprintf(part, sizeof(part), " %s %u/%u (peak %u)", p.name, used, cap, g_peak[i]);

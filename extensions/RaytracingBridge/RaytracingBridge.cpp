@@ -14,6 +14,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <emmintrin.h>
+#include <xmmintrin.h>
 
 #include "BullyDX12/BullyDX12.h"
 #include "../../bridge/BridgeProtocol.h"
@@ -60,9 +62,12 @@ struct MeshKey {
 struct MeshKeyHash {
     size_t operator()(const MeshKey& k) const
     {
-        const auto* p = reinterpret_cast<const uint8_t*>(&k);
+        static_assert(sizeof(MeshKey) % 4 == 0, "hashed as 32-bit words");
+        uint32_t words[sizeof(MeshKey) / 4];
+        memcpy(words, &k, sizeof(words));
         uint32_t h = 2166136261u;
-        for (size_t i = 0; i < sizeof(MeshKey); ++i) { h ^= p[i]; h *= 16777619u; }
+        for (uint32_t w : words) { h = _rotl(h ^ w, 13) * 0x9E3779B1u; }
+        h ^= h >> 15; h *= 0x85EBCA77u; h ^= h >> 13;  // the table uses the low bits, and pointers have none of interest
         return h;
     }
 };
@@ -87,7 +92,109 @@ struct MeshEntry {
     uint64_t             moveSeen = 0;
 };
 
+// One entry per slot: lookups that nearly always repeat a recent key skip the hash table behind it.
+template <typename Key, typename Value, size_t N>
+struct RecentLookups {
+    static_assert((N & (N - 1)) == 0, "a power of two");
+    struct Slot { Key key{}; Value value{}; bool used = false; };
+    Slot slots[N];
+    Slot& At(uint64_t k) { return slots[(k ^ (k >> 12) ^ (k >> 32)) & (N - 1)]; }
+    void Clear() { for (Slot& s : slots) s = Slot{}; }
+};
+
+// A vector of these grows without clearing what is about to be written anyway.
+template <typename T>
+struct RawAllocator : std::allocator<T> {
+    template <typename U> struct rebind { using other = RawAllocator<U>; };
+    RawAllocator() = default;
+    template <typename U> RawAllocator(const RawAllocator<U>&) {}
+    template <typename U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
+    template <typename U, typename... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }
+};
+
+struct StateList {
+    RenderStateOverride states[16];
+    UINT                count = 0;
+    void Set(D3DRENDERSTATETYPE state, DWORD value) { states[count++] = {state, value}; }
+};
+
+// Lab only: ARC_TEST and ARC_SUBMIT. submit.csv gets one row per composed frame: frame, the milliseconds of every step
+// named below, then the scene draws, G-buffer draws, blended draws, class marks merged into them and drawn on their own.
+struct SubmitLab {
+    enum Step { kSlotWait, kFirstUnwrap, kOtherUnwraps, kRecord, kExecute, kFill, kReturn, kBridgeWait, kOutputUnwrap, kOutputList,
+                kOutputReturn, kStretch, kSteps };
+    FILE*         file = nullptr;
+    LARGE_INTEGER frequency = {}, last = {};
+    double        ms[kSteps] = {};
+    uint64_t      before[4] = {};
+    SubmitLab()
+    {
+        if (!getenv("ARC_TEST") || !getenv("ARC_SUBMIT")) return;
+        file = fopen("submit.csv", "w");
+        QueryPerformanceFrequency(&frequency);
+        if (file) fprintf(file, "frame,slot_wait,first_unwrap,other_unwraps,record,execute,fill,return,bridge_wait,output_unwrap,output_list,output_return,stretch,"
+                                "scene_draws,gbuffer_draws,blended_draws,marks_merged,marks_drawn\n");
+    }
+    void Begin()
+    {
+        if (!file) return;
+        for (double& v : ms) v = 0;
+        QueryPerformanceCounter(&last);
+    }
+    void Done(Step step)
+    {
+        if (!file) return;
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        ms[step] = (now.QuadPart - last.QuadPart) * 1000.0 / frequency.QuadPart;
+        last = now;
+    }
+    void Row(uint64_t frame, int sceneDraws, const uint64_t (&totals)[4])
+    {
+        if (!file) return;
+        fprintf(file, "%llu", static_cast<unsigned long long>(frame));
+        for (double v : ms) fprintf(file, ",%.4f", v);
+        fprintf(file, ",%d", sceneDraws);
+        for (int i = 0; i < 4; ++i) { fprintf(file, ",%llu", static_cast<unsigned long long>(totals[i] - before[i])); before[i] = totals[i]; }
+        fputc('\n', file);
+        if (frame % 60 == 0) fflush(file);
+    }
+};
+
+// Lab only. Share one upload allocation across cached immutable skin meshes.
+struct PackedSkin { UINT vertex=0,index=0,generation=0; };
+struct SkinArena {
+    ComPtr<IDirect3DVertexBuffer9> vb;
+    ComPtr<IDirect3DIndexBuffer9> ib;
+    static constexpr UINT vertices=8u<<20, indices=2u<<20;
+    UINT v=0,i=0,generation=1,packed=0,draws=0,errors=0;
+    void reset(){ vb.Reset(); ib.Reset(); v=i=0; ++generation; }
+    bool store(IDirect3DDevice9* dev,const MeshKey& k,const void* raw,UINT bytes,PackedSkin& item) {
+        D3DINDEXBUFFER_DESC desc={};
+        if(FAILED(k.ib->GetDesc(&desc)) || desc.Format!=D3DFMT_INDEX16 || desc.Pool!=D3DPOOL_MANAGED ||
+           (desc.Usage&D3DUSAGE_DYNAMIC) || bytes>vertices) return false;
+        const uint64_t n=(k.primType==D3DPT_TRIANGLESTRIP?k.primCount+2ull:3ull*k.primCount)*2;
+        if(!n || n>indices || 2ull*k.startIndex+n>desc.Size) return false;
+        const DWORD flags=D3DUSAGE_DYNAMIC|D3DUSAGE_WRITEONLY;
+        if(!vb && FAILED(dev->CreateVertexBuffer(vertices,flags,0,D3DPOOL_DEFAULT,&vb,nullptr))) return false;
+        if(!ib && FAILED(dev->CreateIndexBuffer(indices,flags,D3DFMT_INDEX16,D3DPOOL_DEFAULT,&ib,nullptr))) return false;
+        if(v+bytes>vertices || i+n>indices) { ++generation; v=i=0; }
+        void *dst=nullptr,*src=nullptr;
+        if(FAILED(vb->Lock(v,bytes,&dst,v?D3DLOCK_NOOVERWRITE:D3DLOCK_DISCARD))) return false;
+        memcpy(dst,raw,bytes);
+        if(FAILED(vb->Unlock())) return false;
+        if(FAILED(k.ib->Lock(2*k.startIndex,UINT(n),&src,D3DLOCK_READONLY))) return false;
+        HRESULT hr=ib->Lock(i,UINT(n),&dst,i?D3DLOCK_NOOVERWRITE:D3DLOCK_DISCARD);
+        if(SUCCEEDED(hr)){memcpy(dst,src,size_t(n));hr=ib->Unlock();}
+        k.ib->Unlock();
+        if(FAILED(hr)) return false;
+        item={v,i/2,generation};
+        v=(v+bytes+15)&~15u; i=(i+UINT(n)+15)&~15u; ++packed;
+        return true;
+    }
+};
 struct SkinMesh {
+    PackedSkin packed;
     std::vector<float>    pos, uv, weights;
     std::vector<uint32_t> colors;
     std::vector<uint16_t> bones;
@@ -100,12 +207,21 @@ struct VsInfo {
     int  world = -1, viewProj = -1, camera = -1, bone = -1, boneCount = 0;
     bool skinned = false;
     bool outPos1 = false, outNrm4 = false;
+    int  emissive = -1;
+};
+
+struct Declaration {
+    ComPtr<IDirect3DVertexDeclaration9> held;  // so the address cannot come to mean another declaration
+    D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1] = {};
+    UINT              n = 0;
 };
 
 bool CameraFromViewProj(const float m[4][4], float c[3]);
 
 struct PsShadowInfo {
     int sampler = -1, matrix = -1, bias = -1, lightPos = -1, sunColor = -1, ambient = -1, base = -1;
+    int specularPower = -1, emissive = -1;
+    bool reflection = false;
     bool Valid() const { return sampler >= 0 && sampler < 8 && matrix >= 0 && bias >= 0; }
 };
 
@@ -136,6 +252,7 @@ public:
     void OnDeviceLost() override;
     DrawResult OnDraw(const DrawCallInfo& d) override;
     void OnPresent(const FrameInfo& frame) override;
+    void OnGameFrame() override;
     void OnClear(DWORD flags, IDirect3DSurface9* renderTarget0, IDirect3DSurface9* depthStencil) override;
     void OnCopySurface(IDirect3DSurface9* source, IDirect3DSurface9* dest) override;
 
@@ -164,12 +281,18 @@ private:
     bool          DrawLit(const DrawCallInfo& d, const VsInfo& vi);
     bool          InView(const MeshEntry& m, const MeshEntry::Placed& pl) const;
     std::unordered_map<uint64_t, bool> m_psTexkill;
+    RecentLookups<uint64_t, bool, 64> m_recentTexkill;
     uint32_t      m_texkillShaders = 0;
     bool          PsUsesTexkill(uint64_t hash)
     {
         if (!hash) return false;
+        auto& recent = m_recentTexkill.At(hash);
+        if (recent.used && recent.key == hash) return recent.value;
         auto it = m_psTexkill.find(hash);
-        if (it != m_psTexkill.end()) return it->second;
+        if (it != m_psTexkill.end()) {
+            recent = {hash, it->second, true};
+            return it->second;
+        }
         bool k = false;
         auto code = m_psCode.find(hash);
         rtpatch::ShaderUsage u;
@@ -206,6 +329,11 @@ private:
     MeshEntry*    GetOrCreateMesh(const DrawCallInfo& d, const MeshKey& k, const D3DVERTEXELEMENT9& pos, const D3DVERTEXELEMENT9* uv, const D3DVERTEXELEMENT9* color);
     void          CaptureSkinned(const DrawCallInfo& d, const VsInfo& vi);
     uint32_t      TextureIdFor(IDirect3DBaseTexture9* t);
+    uint32_t      ResolveTextureId(IDirect3DTexture9* t);
+    void          ReleaseFrameTextures();
+    const Declaration* DeclarationFor(IDirect3DVertexDeclaration9* decl);
+    void          CountDraw(const DrawCallInfo& d, const VsInfo* vi, bool scene);
+    void          ReportDrawKinds();
 
     bool Composite(IDirect3DSurface9* target, IDirect3DSurface9* depth);
     void Watchdog();
@@ -305,6 +433,13 @@ private:
     std::vector<uint32_t>                               m_pendingDestroy;
     uint32_t                                            m_nextMeshId = 1;
     UINT                                                m_meshesCreatedThisFrame = 0;
+    // Things seen for the first time are handed to the bridge a few per frame: it builds all it gets before the next frame
+    // may go on. See StreamLimits.
+    int                                                 m_smoothMeshes = 0;
+    bool                                                m_newScene = true;
+    UINT                                                m_meshLimit = 64, m_texLimit = 8, m_meshesRefused = 0, m_texRefused = 0;
+    uint32_t                                            m_sentMeshes = 0, m_sentTextures = 0, m_sentKb = 0;
+    void                                                StreamLimits();
 
     UINT                 m_bbWidth = 0, m_bbHeight = 0;
     int                  m_sceneDraws = 0;
@@ -432,8 +567,10 @@ private:
     float                m_sunMinZ = 0.05f;
     uint64_t             m_retainFrames = 1800;
     float                m_retainRadius = 800.0f;
+    SkinArena m_arena;
+    PackedSkin m_packed;
     std::unordered_map<MeshKey, SkinMesh, MeshKeyHash> m_skin;
-    std::vector<uint8_t>     m_dynData;
+    std::vector<uint8_t, RawAllocator<uint8_t>> m_dynData;
     std::vector<br::DynGeom> m_dynGeoms;
     struct TexKey {
         void* tex; UINT w, h, fmt;
@@ -443,6 +580,68 @@ private:
     struct PendingTex { br::TexOp op; std::vector<uint8_t> data; };
     std::unordered_map<TexKey, uint32_t, TexKeyHash> m_texIds;
     std::vector<PendingTex>  m_pendingTex;
+    // Ids already looked up this frame. Each entry holds a reference, so an address cannot be reused while it is listed.
+    std::unordered_map<IDirect3DBaseTexture9*, uint32_t> m_frameTexIds;
+    std::unordered_set<IDirect3DBaseTexture9*> m_texWaiting;  // refused this frame; held by the table above
+    std::unordered_map<IDirect3DVertexDeclaration9*, Declaration> m_declarations;
+    // Entries of the tables behind these are never erased and never move, except where Clear() is called.
+    RecentLookups<uint64_t, const VsInfo*, 64>                 m_recentVs;
+    RecentLookups<uint64_t, const PsShadowInfo*, 64>           m_recentPs;
+    RecentLookups<uint64_t, int, 64>                           m_recentSun;
+    RecentLookups<uint64_t, const std::vector<LightRegs>*, 128> m_recentLights;
+    RecentLookups<uint64_t, const PatchedVSInfo*, 64>          m_recentPatchedVs;
+    RecentLookups<uint64_t, IDirect3DPixelShader9*, 128>       m_recentPatchedPs;
+    RecentLookups<IDirect3DBaseTexture9*, uint32_t, 512>       m_recentTextures;
+    const Declaration*       m_lastDeclaration = nullptr;
+    // The view of the last world draw: nearly every draw of a frame repeats it.
+    struct { float regs[16]; IDirect3DSurface9* rt; int orientation, hand, pass; bool valid; } m_lastView = {};
+    bool                     m_mergeMarks = true;
+    int                      m_mergeCap = -1;
+    bool                     CanMergeMarks();
+    uint64_t                 m_marksMerged = 0, m_marksDrawn = 0;
+    SubmitLab                m_lab;
+    // What the draws of one frame in 600 are, so that the ones outside the world pass have a name.
+    struct DrawKindKey {
+        uint64_t vs;
+        UINT     rtW, rtH, vpW, vpH;
+        uint32_t format;
+        uint8_t  scene, z, zWrite, colorWrite, blend, camera, up, pad[5];
+        bool operator==(const DrawKindKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
+    };
+    static_assert(sizeof(DrawKindKey) == 40, "compared as bytes: no hidden padding");
+    struct DrawKindCount { DrawKindKey key; uint32_t draws; uint64_t prims; };
+    std::vector<DrawKindCount> m_drawKinds;
+    // Frames completed in lock step since the shared textures were made; see Composite.
+    uint32_t                 m_lockStep = 0;
+    static constexpr uint32_t kLockStepFrames = 240;  // past the bridge's own start-up probes (frames 5, 60 and 200)
+
+    // The game's shadow maps, left out while the picture shown is the ray traced one. Decided once per frame, at the
+    // first map; any frame that was not traced, or ray tracing switched off, brings them back with the next frame.
+    static constexpr uint32_t kShadowArmFrames = 30;
+    static constexpr DWORD    kShadowPatienceMs = 1000;
+    bool        SkipShadowMap(const float* background);
+    bool        SkipShadowMapAhead(IDirect3DDevice9* recording, const float* background);
+    bool        WhitenShadowMap(bool white);
+    const char* WhyShadowMaps();
+    void        EndShadowFrame();
+    bool        TestShadowFailure();
+    bool        m_shadowDecided = false;     // for this frame
+    const char* m_shadowWhy = nullptr;       // why this frame draws them; null: it does not
+    // With a render thread the game reaches its shadow maps before the frame ahead of it is shown. It goes by the state
+    // after the last frame shown; should ray tracing fail in between, the frame is held like any other without shadows.
+    std::atomic<bool> m_shadowVerdict{false};
+    bool        m_shadowAhead = false;       // the game's thread: the verdict for the whole frame it is making
+    bool        m_shadowSkippedNow = false;  // at least one map left out of this frame
+    bool        m_shadowOff = false;         // last frame's state, to log changes
+    bool        m_bridgeCovers = false;      // the bridge traces such a frame whatever F9 did meanwhile
+    bool        m_exposureFixed = false;     // the exposure meter reads the raster picture
+    uint32_t    m_exposureGen = ~0u;
+    uint32_t    m_shadowGood = 0;            // traced frames in a row with ray tracing on
+    uint64_t    m_shadowComposited = 0;      // m_statsComposited at the end of the last frame
+    uint32_t    m_shadowLogs = 0;
+    int         m_shadowTestStage = 0;
+    uint64_t    m_shadowMapsSkipped = 0, m_shadowMapsDrawn = 0, m_shadowOddTarget = 0;
+    uint64_t    m_shadowFramesSkipped = 0, m_shadowFramesExposed = 0, m_shadowReturns = 0;
     uint32_t                 m_nextTexId = 1;
     UINT                     m_texCreatedThisFrame = 0;
     uint64_t                 m_dynDrawsLast = 0;
@@ -504,6 +703,9 @@ bool RaytracingBridge::OnInitialize(IHost* host)
     m_invertSun        = host->GetConfigInt("RaytracingBridge", "InvertShaderSunDirection", 1) != 0;
     m_minSceneDraws    = std::max(1, host->GetConfigInt("RaytracingBridge", "MinSceneDraws", 20));
     m_maxMeshesPerFrame = std::max(1, host->GetConfigInt("RaytracingBridge", "MaxNewMeshesPerFrame", 64));
+    m_smoothMeshes     = std::clamp(host->GetConfigInt("RaytracingBridge", "SmoothNewMeshes", 0), 0, m_maxMeshesPerFrame);
+    m_meshLimit        = static_cast<UINT>(m_maxMeshesPerFrame);
+    if (m_smoothMeshes) host->Log(LogLevel::Info, "RaytracingBridge: new meshes: %d per frame, more only for a new scene", m_smoothMeshes);
     m_evictAfter       = static_cast<uint64_t>(std::max(60, host->GetConfigInt("RaytracingBridge", "EvictAfterFrames", 3600)));
     m_retainFrames     = static_cast<uint64_t>(std::max(0, host->GetConfigInt("RaytracingBridge", "RetainFrames", 1800)));
     m_retainRadius     = host->GetConfigFloat("RaytracingBridge", "RetainRadius", 800.0f);
@@ -522,6 +724,7 @@ bool RaytracingBridge::OnInitialize(IHost* host)
     m_bakedPools       = host->GetConfigFloat("Light", "BakedLampPools", 0.0f);
     m_fullRT           = host->GetConfigInt("Light", "FullRayTracing", 1) != 0;
     m_blendedGBuffer   = host->GetConfigInt("RaytracingBridge", "BlendedGBuffer", 1) != 0;
+    m_mergeMarks       = host->GetConfigInt("RaytracingBridge", "MergeBlendedMarks", 1) != 0;
     m_dropHiddenInView = host->GetConfigInt("RaytracingBridge", "DropHiddenInView", 0) != 0;
     m_lightMaxRadius   = host->GetConfigFloat("Light", "GameLightMaxRadius", 40.0f);
     m_emitLampMin      = host->GetConfigFloat("Light", "EmitLampMin", 0.5f);
@@ -566,6 +769,10 @@ bool RaytracingBridge::OnInitialize(IHost* host)
     if (host->GetConfigInt("Culling", "GameFrustum", 0) == 0)
         m_ownCull = gameculling::DisableFrustum([host](const std::string& line) { host->Log(LogLevel::Info, "RaytracingBridge: %s", line.c_str()); });
     if (!m_ownCull && getenv("BULLYRT_TEST_OWNCULL")) m_ownCull = true;
+    if (m_fullRT && host->GetConfigInt("Culling", "GameShadowMaps", 0) == 0)
+        gameculling::HookShadowMaps([this](const float* background) { return SkipShadowMap(background); },
+                                    [host](const std::string& line) { host->Log(LogLevel::Info, "RaytracingBridge: %s", line.c_str()); });
+    gameculling::StartWorldLab([host](const std::string& line) { host->Log(LogLevel::Info, "RaytracingBridge: %s", line.c_str()); });
     if (m_ownCull) m_retainFrames = std::min<uint64_t>(m_retainFrames, static_cast<uint64_t>(m_retainOwn));
     m_watchdogStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     m_watchdogThread = CreateThread(nullptr, 0, &RaytracingBridge::WatchdogThread, this, 0, nullptr);
@@ -661,6 +868,7 @@ void RaytracingBridge::Disable(const char* why)
 {
     if (m_disabling.exchange(true)) return;
     m_enabled = false;
+    m_shadowVerdict = false;
     gameculling::Restore();
     m_ownCull = false;
     m_host->Log(LogLevel::Error, "RaytracingBridge: disabled - %s", why);
@@ -686,9 +894,9 @@ void RaytracingBridge::Watchdog()
     if (m_header->completedFrame != m_lastCompleted || m_header->completedFrame >= m_frameId) {
         m_lastCompleted    = m_header->completedFrame;
         m_lastProgressTick = now;
-    } else if (now - m_lastProgressTick > 4000) {
+    } else if (now - m_lastProgressTick > (m_lastCompleted ? 4000u : 120000u)) {
         if (m_process) TerminateProcess(m_process, 1);
-        Disable("bridge stopped responding for 4 s");
+        Disable(m_lastCompleted ? "bridge stopped responding for 4 s" : "first RT frame timed out after 120 s");
     }
 }
 
@@ -716,6 +924,7 @@ void RaytracingBridge::OnDeviceLost()
     m_visTex.Reset();
     m_mainRT = nullptr;
     m_passes.clear();
+    m_lastView = {};
     ReleaseGBuffer();
     m_visW = m_visH = 0;
     m_visValid = false;
@@ -730,8 +939,12 @@ void RaytracingBridge::OnDeviceLost()
         if (kv.first.ib) kv.first.ib->Release();
     }
     m_skin.clear();
+    m_arena.reset();
     m_dynData.clear();
     m_dynGeoms.clear();
+    ReleaseFrameTextures();
+    m_declarations.clear();
+    m_lastDeclaration = nullptr;
     m_texIds.clear();
     m_sceneRT = m_sceneDS = nullptr;
     m_sceneDraws = 0;
@@ -786,6 +999,7 @@ bool RaytracingBridge::CreateSharedResources(UINT w, UINT h)
     m_outputFree[0] = m_outputFree[1] = m_gameValue;
     m_lastConsumed = m_frameId;
     m_visValid = false;
+    m_lockStep = 0;
     MemoryBarrier();
     m_header->resourceGeneration = gen;
     SetEvent(m_frameEvent);
@@ -889,8 +1103,13 @@ bool RaytracingBridge::EnsurePipelines(DXGI_FORMAT target)
 
 const VsInfo& RaytracingBridge::VsInfoFor(uint64_t hash)
 {
+    auto& recent = m_recentVs.At(hash);
+    if (recent.used && recent.key == hash) return *recent.value;
     auto it = m_vsInfo.find(hash);
-    if (it != m_vsInfo.end()) return it->second;
+    if (it != m_vsInfo.end()) {
+        recent = {hash, &it->second, true};
+        return it->second;
+    }
     VsInfo v;
     UINT reg = 0, cnt = 0, set = 0;
     if (m_host->FindShaderConstant(ShaderStage::Vertex, hash, "mWorld", &reg, &cnt, &set) && cnt >= 3 && set == 2)
@@ -904,6 +1123,8 @@ const VsInfo& RaytracingBridge::VsInfoFor(uint64_t hash)
         v.bone      = static_cast<int>(reg);
         v.boneCount = static_cast<int>(cnt);
     }
+    if (m_host->FindShaderConstant(ShaderStage::Vertex, hash, "cEmissive_Material", &reg, &cnt, &set) && set == 2)
+        v.emissive = static_cast<int>(reg);
     auto code = m_vsCode.find(hash);
     if (code != m_vsCode.end()) {
         rtpatch::ShaderUsage u;
@@ -917,8 +1138,13 @@ const VsInfo& RaytracingBridge::VsInfoFor(uint64_t hash)
 
 int RaytracingBridge::SunRegisterFor(uint64_t psHash)
 {
+    auto& recent = m_recentSun.At(psHash);
+    if (recent.used && recent.key == psHash) return recent.value;
     auto it = m_psSun.find(psHash);
-    if (it != m_psSun.end()) return it->second;
+    if (it != m_psSun.end()) {
+        recent = {psHash, it->second, true};
+        return it->second;
+    }
     UINT reg = 0, cnt = 0, set = 0;
     const int r = m_host->FindShaderConstant(ShaderStage::Pixel, psHash, "vDirection_ShadowSpotLight0", &reg, &cnt, &set) &&
                           set == 2
@@ -930,8 +1156,13 @@ int RaytracingBridge::SunRegisterFor(uint64_t psHash)
 
 const PsShadowInfo& RaytracingBridge::PsShadowFor(uint64_t psHash)
 {
+    auto& recent = m_recentPs.At(psHash);
+    if (recent.used && recent.key == psHash) return *recent.value;
     auto it = m_psShadow.find(psHash);
-    if (it != m_psShadow.end()) return it->second;
+    if (it != m_psShadow.end()) {
+        recent = {psHash, &it->second, true};
+        return it->second;
+    }
     PsShadowInfo si;
     UINT reg = 0, cnt = 0, set = 0;
     if (m_host->FindShaderConstant(ShaderStage::Pixel, psHash, "tShadowMap_ShadowSpotLight0", &reg, &cnt, &set) && set == 3)
@@ -949,6 +1180,11 @@ const PsShadowInfo& RaytracingBridge::PsShadowFor(uint64_t psHash)
         si.sunColor = static_cast<int>(reg);
     if (m_host->FindShaderConstant(ShaderStage::Pixel, psHash, "cAmbientLight", &reg, &cnt, &set) && set == 2)
         si.ambient = static_cast<int>(reg);
+    if (m_host->FindShaderConstant(ShaderStage::Pixel, psHash, "fSpecularPower_Material", &reg, &cnt, &set) && set == 2)
+        si.specularPower = static_cast<int>(reg);
+    if (m_host->FindShaderConstant(ShaderStage::Pixel, psHash, "cEmissive_Material", &reg, &cnt, &set) && set == 2)
+        si.emissive = static_cast<int>(reg);
+    si.reflection = m_host->FindShaderConstant(ShaderStage::Pixel, psHash, "tReflection", &reg, &cnt, &set) && set == 3;
     return m_psShadow.emplace(psHash, si).first->second;
 }
 
@@ -1002,8 +1238,13 @@ bool RaytracingBridge::ChooseResources()
 
 const RaytracingBridge::PatchedVSInfo& RaytracingBridge::PatchedVS(uint64_t hash, int worldReg)
 {
+    auto& recent = m_recentPatchedVs.At(hash);
+    if (recent.used && recent.key == hash) return *recent.value;
     auto it = m_patchedVS.find(hash);
-    if (it != m_patchedVS.end()) return it->second;
+    if (it != m_patchedVS.end()) {
+        recent = {hash, &it->second, true};
+        return it->second;
+    }
     PatchedVSInfo info;
     auto code = m_vsCode.find(hash);
     if (code != m_vsCode.end()) {
@@ -1018,8 +1259,13 @@ const RaytracingBridge::PatchedVSInfo& RaytracingBridge::PatchedVS(uint64_t hash
 IDirect3DPixelShader9* RaytracingBridge::PatchedPS(uint64_t hash, bool skinned)
 {
     const uint64_t key = hash ^ (skinned ? 0xC2B2AE3D27D4EB4Full : 0);
+    auto& recent = m_recentPatchedPs.At(key);
+    if (recent.used && recent.key == key) return recent.value;
     auto it = m_patchedPS.find(key);
-    if (it != m_patchedPS.end()) return it->second.Get();
+    if (it != m_patchedPS.end()) {
+        recent = {key, it->second.Get(), true};
+        return it->second.Get();
+    }
     ComPtr<IDirect3DPixelShader9> sh;
     auto code = m_psCode.find(hash);
     if (code != m_psCode.end()) {
@@ -1062,6 +1308,7 @@ bool RaytracingBridge::EnsureGBuffer()
 
 void RaytracingBridge::ReleaseGBuffer()
 {
+    m_host->RestoreGameState();
     for (int i = 0; i < 3; ++i) { m_gbufSurf[i].Reset(); m_gbufTex[i].Reset(); }
     m_gbufW = m_gbufH = 0;
 }
@@ -1070,6 +1317,7 @@ void RaytracingBridge::ClearGBuffer(IDirect3DSurface9* sceneSoFar)
 {
     if (!m_gbufSurf[0]) return;
     IDirect3DDevice9* dev = m_host->GetDevice9();
+    m_host->RestoreGameState();
     for (int i = 0; i < 3; ++i) dev->ColorFill(m_gbufSurf[i].Get(), nullptr, 0x00000000);
     if (sceneSoFar) dev->StretchRect(sceneSoFar, nullptr, m_gbufSurf[2].Get(), nullptr, D3DTEXF_POINT);
 }
@@ -1091,6 +1339,32 @@ bool RaytracingBridge::DrawLit(const DrawCallInfo& d, const VsInfo& vi)
 
     if (!hasNormal) ++m_litSkip[0];
     if (!d.renderStates || !hasNormal || m_gbufFailed || !EnsureGBuffer()) return false;
+    const auto issueInto = [&](IDirect3DVertexShader9* vs, IDirect3DPixelShader9* ps, const float* constants, const StateList* states) {
+        DrawReplacement r;
+        r.vertexShader    = vs;  // null for characters: they keep the game's
+        r.pixelShader     = ps;
+        r.psConstants     = constants;
+        r.psConstantStart = static_cast<UINT>(m_patchConst);
+        r.psConstantCount = rtpatch::kConstCount;
+        for (int i = 0; i < 3; ++i) r.extraTargets[i] = m_gbufSurf[i].Get();
+        if (states) { r.renderStates = states->states; r.renderStateCount = states->count; }
+        if(m_packed.generation==m_arena.generation){
+            auto* dev=m_host->GetDevice9();
+            if(SUCCEEDED(dev->SetStreamSource(0,m_arena.vb.Get(),m_packed.vertex,d.streamStride[0]))){
+                if(SUCCEEDED(dev->SetIndices(m_arena.ib.Get()))){
+                    auto packed=d;
+                    packed.baseVertexIndex=0;
+                    packed.startIndexOrVertex=m_packed.index;
+                    HRESULT hr=m_host->IssueDraw(packed,&r);
+                    dev->SetIndices(d.indexBuffer);
+                    dev->SetStreamSource(0,d.streamSource[0],d.streamOffset[0],d.streamStride[0]);
+                    if(SUCCEEDED(hr)){++m_arena.draws;return hr;}
+                } else dev->SetStreamSource(0,d.streamSource[0],d.streamOffset[0],d.streamStride[0]);
+            }
+            ++m_arena.errors;
+        }
+        return m_host->IssueDraw(d, &r);
+    };
     if (!vi.skinned && patchedVs && m_header && !m_header->rtDisabled) {
         bool mirror = false;
         for (int s = 0; s < 8 && !mirror; ++s) {
@@ -1105,18 +1379,8 @@ bool RaytracingBridge::DrawLit(const DrawCallInfo& d, const VsInfo& vi)
                 m_host->Log(LogLevel::Info, "RaytracingBridge: mirror shader %s", m_mirrorPS ? "ready: mirrors reflect the traced world" : "FAILED");
             }
             if (m_mirrorPS) {
-                const float mc[rtpatch::kConstCount][4] = {{0.5f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.05f + 252.0f / 255.0f * 0.35f, 0.0f, 1.0f}};
-                dev->SetVertexShader(patchedVs);
-                dev->SetPixelShader(m_mirrorPS.Get());
-                dev->SetPixelShaderConstantF(static_cast<UINT>(m_patchConst), &mc[0][0], rtpatch::kConstCount);
-                for (DWORD i = 0; i < 3; ++i) dev->SetRenderTarget(i + 1, m_gbufSurf[i].Get());
-                const HRESULT hr = d.kind == DrawKind::IndexedPrimitive
-                    ? dev->DrawIndexedPrimitive(d.primitiveType, d.baseVertexIndex, d.minVertexIndex, d.numVertices, d.startIndexOrVertex, d.primitiveCount)
-                    : dev->DrawPrimitive(d.primitiveType, d.startIndexOrVertex, d.primitiveCount);
-                for (DWORD i = 1; i <= 3; ++i) dev->SetRenderTarget(i, nullptr);
-                dev->SetVertexShader(d.vertexShader);
-                dev->SetPixelShader(d.pixelShader);
-                dev->SetPixelShaderConstantF(static_cast<UINT>(m_patchConst), d.psConstantsF + m_patchConst * 4, rtpatch::kConstCount);
+                const float mc[rtpatch::kConstCount][4] = {{0.5f, 0.0f, 0.0f, 0.05f + 252.0f / 255.0f * 0.35f}, {0.0f, 0.0f, 0.0f, 1.0f}};
+                const HRESULT hr = issueInto(patchedVs, m_mirrorPS.Get(), &mc[0][0], nullptr);
                 if (m_mirrorDraws++ == 0) m_host->Log(LogLevel::Info, "RaytracingBridge: first mirror drawn into the G-buffer (%s)", SUCCEEDED(hr) ? "ok" : "draw failed");
                 return SUCCEEDED(hr);
             }
@@ -1138,108 +1402,105 @@ bool RaytracingBridge::DrawLit(const DrawCallInfo& d, const VsInfo& vi)
     }
     IDirect3DPixelShader9* ps = PatchedPS(d.pixelShaderHash, vi.skinned);
     if (!ps) { ++m_litSkip[4]; return false; }
-    IDirect3DDevice9* dev = m_host->GetDevice9();
 
     float roughness = 0.8f;
-    UINT reg = 0, cnt = 0, set = 0;
-    if (m_host->FindShaderConstant(ShaderStage::Pixel, d.pixelShaderHash, "fSpecularPower_Material", &reg, &cnt, &set) && set == 2) {
-        const float power = std::max(d.psConstantsF[reg * 4], 0.0f);
+    const PsShadowInfo& material = PsShadowFor(d.pixelShaderHash);
+    if (material.specularPower >= 0) {
+        const float power = std::max(d.psConstantsF[material.specularPower * 4], 0.0f);
         roughness = std::clamp(std::sqrt(2.0f / (power + 2.0f)), 0.04f, 1.0f);
     }
-    {
-        UINT rReg = 0, rCnt = 0, rSet = 0;
-        if (m_drawIsMirrorFloor) roughness = std::min(roughness, 0.3f);
-        else if (m_host->FindShaderConstant(ShaderStage::Pixel, d.pixelShaderHash, "tReflection", &rReg, &rCnt, &rSet) && rSet == 3) roughness = std::min(roughness, 0.45f);
-    }
+    if (m_drawIsMirrorFloor) roughness = std::min(roughness, 0.3f);
+    else if (material.reflection) roughness = std::min(roughness, 0.45f);
     float c[rtpatch::kConstCount][4] = {};
+    constexpr float kEverywhere = -1.0f, kVisible = 8.0f / 255.0f;  // the least alpha that counts as covering the pixel
     c[0][0] = 0.5f;
+    c[0][1] = blended && !additive && !m_drawIsMirrorFloor ? kVisible : kEverywhere;
     c[1][0] = roughness;
-    c[1][1] = d.renderStates[D3DRS_ALPHATESTENABLE] || blended ? 0.5f : 1.0f;
+    c[0][3] = d.renderStates[D3DRS_ALPHATESTENABLE] || blended ? 0.5f : 1.0f;
     {
         const int matSampler = d.pixelShaderHash ? PsShadowFor(d.pixelShaderHash).base : -1;
         const uint32_t matTex = matSampler >= 0 && matSampler < 8 ? TextureIdFor(d.textures[matSampler]) : 0;
         const uint8_t emit = (m_header && matTex && matTex < br::kMaxTexMaterials) ? m_header->texEmissive[matTex] : 0;
-        if (emit) c[1][1] = 0.05f + emit / 255.0f * 0.35f;
+        if (emit) c[0][3] = 0.05f + emit / 255.0f * 0.35f;
     }
     c[1][2] = blended ? 1.0f : 0.0f;
     c[1][3] = (d.renderStates[D3DRS_ALPHATESTENABLE] || PsUsesTexkill(d.pixelShaderHash)) ? 0.0f : 1.0f;
     static const bool testAllCharacters = getenv("BULLYRT_TEST_ALLCHAR") != nullptr;
-    if ((vi.skinned || testAllCharacters) && !blended) c[1][1] = 0.8f;
-    if (m_drawIsMirrorFloor) { c[1][2] = 0.0f; c[1][3] = 1.0f; c[1][1] = 0.95f; }
+    if ((vi.skinned || testAllCharacters) && !blended) c[0][3] = 0.8f;
+    if (m_drawIsMirrorFloor) { c[1][2] = 0.0f; c[1][3] = 1.0f; c[0][3] = 0.95f; }
 
-    auto issue = [&]() {
-        return d.kind == DrawKind::IndexedPrimitive
-                   ? dev->DrawIndexedPrimitive(d.primitiveType, d.baseVertexIndex, d.minVertexIndex, d.numVertices, d.startIndexOrVertex, d.primitiveCount)
-                   : dev->DrawPrimitive(d.primitiveType, d.startIndexOrVertex, d.primitiveCount);
-    };
-    auto markPass = [&](float mark, bool cutOut) {
-        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
-        dev->SetRenderState(D3DRS_COLORWRITEENABLE1, 0);
-        dev->SetRenderState(D3DRS_COLORWRITEENABLE2, D3DCOLORWRITEENABLE_ALPHA);
-        dev->SetRenderState(D3DRS_COLORWRITEENABLE3, 0);
-        dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        if (d.renderStates[D3DRS_ZFUNC] == D3DCMP_LESS) dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-        dev->SetRenderState(D3DRS_ALPHATESTENABLE, cutOut ? TRUE : FALSE);
-        dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
-        dev->SetRenderState(D3DRS_ALPHAREF, 8);
+    if (blended) {
+        // Colour first, with the game's blending and nothing for the G-buffer but the class, which goes where the surface
+        // shows. Then the G-buffer and the depth, where it is dense enough to be the surface that rays start from.
+        const DWORD* const rs = d.renderStates;
+        const bool rays       = m_header && !m_header->rtDisabled;
+        const bool depthLater = !additive && zwrite && !m_drawIsMirrorFloor && rays;
+        bool       marked     = additive;
+        if (!additive && !m_drawIsMirrorFloor && !vi.skinned && rays && d.pixelShaderHash)
+            marked = material.base >= 0 && material.base < 8 && d.textures[material.base];
+        const float mark = additive ? 0.905f : 0.915f;
+
+        // One draw does both only if the colour's tests let through every pixel that takes the class, and its alpha, which
+        // needs the blending for the class, is not written.
+        const DWORD func = rs[D3DRS_ALPHAFUNC];
+        const bool sameAlphaTest = !rs[D3DRS_ALPHATESTENABLE] || func == D3DCMP_ALWAYS ||
+                                   (!additive && (func == D3DCMP_GREATER || func == D3DCMP_GREATEREQUAL) && rs[D3DRS_ALPHAREF] <= 8);
+        const bool merged = marked && sameAlphaTest && rs[D3DRS_ZFUNC] != D3DCMP_LESS && !(rs[D3DRS_COLORWRITEENABLE] & D3DCOLORWRITEENABLE_ALPHA) &&
+                            rs[D3DRS_SRCBLEND] != D3DBLEND_BLENDFACTOR && rs[D3DRS_SRCBLEND] != D3DBLEND_INVBLENDFACTOR && CanMergeMarks();
+        const auto classBlend = [&](StateList& list) {  // class where the shader's oC2.a is 1, untouched where it is 0
+            const DWORD v = static_cast<DWORD>(mark * 255.0f + 0.5f);
+            list.Set(D3DRS_SEPARATEALPHABLENDENABLE, TRUE);
+            list.Set(D3DRS_SRCBLENDALPHA, D3DBLEND_BLENDFACTOR);
+            list.Set(D3DRS_DESTBLENDALPHA, D3DBLEND_INVSRCALPHA);
+            list.Set(D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD);
+            list.Set(D3DRS_BLENDFACTOR, D3DCOLOR_ARGB(v, v, v, v));
+        };
+
         float mc[rtpatch::kConstCount][4];
         memcpy(mc, c, sizeof(mc));
-        mc[1][1] = mark;
-        if (patchedVs) dev->SetVertexShader(patchedVs);
-        dev->SetPixelShader(ps);
-        dev->SetPixelShaderConstantF(static_cast<UINT>(m_patchConst), &mc[0][0], rtpatch::kConstCount);
-        for (DWORD i = 0; i < 3; ++i) dev->SetRenderTarget(i + 1, m_gbufSurf[i].Get());
-        issue();
-        for (DWORD i = 1; i <= 3; ++i) dev->SetRenderTarget(i, nullptr);
-        if (patchedVs) dev->SetVertexShader(d.vertexShader);
-        dev->SetPixelShader(d.pixelShader);
-        dev->SetPixelShaderConstantF(static_cast<UINT>(m_patchConst), d.psConstantsF + m_patchConst * 4, rtpatch::kConstCount);
-        for (D3DRENDERSTATETYPE s : {D3DRS_ALPHABLENDENABLE, D3DRS_COLORWRITEENABLE, D3DRS_COLORWRITEENABLE1, D3DRS_COLORWRITEENABLE2, D3DRS_COLORWRITEENABLE3, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_ALPHATESTENABLE, D3DRS_ALPHAFUNC, D3DRS_ALPHAREF})
-            dev->SetRenderState(s, d.renderStates[s]);
-    };
-    if (additive) {
-        const HRESULT drawn = issue();
-        if (FAILED(drawn)) return true;
-        markPass(0.905f, false);
-        return true;
-    }
-    if (blended) {
-        const bool depthLater = zwrite && !m_drawIsMirrorFloor && m_header && !m_header->rtDisabled;
-        if (depthLater) dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-        const HRESULT first = issue();
-        if (depthLater) dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
-        if (FAILED(first)) return true;
-        if (!m_drawIsMirrorFloor && !vi.skinned && m_header && !m_header->rtDisabled && d.pixelShaderHash) {
-            const int decalSampler = PsShadowFor(d.pixelShaderHash).base;
-            if (decalSampler >= 0 && decalSampler < 8 && d.textures[decalSampler]) markPass(0.915f, true);
+        mc[0][3] = merged ? 1.0f : mark;
+        {
+            StateList colour;
+            colour.Set(D3DRS_COLORWRITEENABLE1, 0);
+            colour.Set(D3DRS_COLORWRITEENABLE2, merged ? D3DCOLORWRITEENABLE_ALPHA : 0);
+            colour.Set(D3DRS_COLORWRITEENABLE3, 0);
+            if (depthLater) colour.Set(D3DRS_ZWRITEENABLE, FALSE);
+            if (merged) classBlend(colour);
+            if (FAILED(issueInto(patchedVs, ps, &mc[0][0], &colour))) return false;
         }
-        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
-        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0);
-        dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
-        if (d.renderStates[D3DRS_ZFUNC] == D3DCMP_LESS) dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
-        dev->SetRenderState(D3DRS_ALPHATESTENABLE, m_drawIsMirrorFloor ? FALSE : TRUE);
-        dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
-        dev->SetRenderState(D3DRS_ALPHAREF, zwrite ? 190 : 230);
-    }
+        if (merged) {
+            ++m_marksMerged;
+        } else if (marked) {
+            StateList alone;
+            alone.Set(D3DRS_ALPHABLENDENABLE, FALSE);
+            alone.Set(D3DRS_COLORWRITEENABLE, 0);
+            alone.Set(D3DRS_COLORWRITEENABLE1, 0);
+            alone.Set(D3DRS_COLORWRITEENABLE2, D3DCOLORWRITEENABLE_ALPHA);
+            alone.Set(D3DRS_COLORWRITEENABLE3, 0);
+            alone.Set(D3DRS_ZWRITEENABLE, FALSE);
+            if (rs[D3DRS_ZFUNC] == D3DCMP_LESS) alone.Set(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+            alone.Set(D3DRS_ALPHATESTENABLE, additive ? FALSE : TRUE);
+            alone.Set(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+            alone.Set(D3DRS_ALPHAREF, 8);
+            issueInto(patchedVs, ps, &mc[0][0], &alone);
+            ++m_marksDrawn;
+        }
+        if (additive) return true;
 
-    if (patchedVs) dev->SetVertexShader(patchedVs);
-    dev->SetPixelShader(ps);
-    dev->SetPixelShaderConstantF(static_cast<UINT>(m_patchConst), &c[0][0], rtpatch::kConstCount);
-    for (DWORD i = 0; i < 3; ++i) dev->SetRenderTarget(i + 1, m_gbufSurf[i].Get());
-
-    const HRESULT hr = issue();
-
-    for (DWORD i = 1; i <= 3; ++i) dev->SetRenderTarget(i, nullptr);
-    if (patchedVs) dev->SetVertexShader(d.vertexShader);
-    dev->SetPixelShader(d.pixelShader);
-    dev->SetPixelShaderConstantF(static_cast<UINT>(m_patchConst), d.psConstantsF + m_patchConst * 4, rtpatch::kConstCount);
-    if (blended) {
-        for (D3DRENDERSTATETYPE s : {D3DRS_ALPHABLENDENABLE, D3DRS_COLORWRITEENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_ALPHATESTENABLE, D3DRS_ALPHAFUNC, D3DRS_ALPHAREF})
-            dev->SetRenderState(s, d.renderStates[s]);
-        if (SUCCEEDED(hr)) ++m_statsBlendedGBuffer;
+        StateList dense;
+        dense.Set(D3DRS_ALPHABLENDENABLE, FALSE);
+        dense.Set(D3DRS_COLORWRITEENABLE, 0);
+        dense.Set(D3DRS_ZWRITEENABLE, TRUE);
+        if (rs[D3DRS_ZFUNC] == D3DCMP_LESS) dense.Set(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        dense.Set(D3DRS_ALPHATESTENABLE, m_drawIsMirrorFloor ? FALSE : TRUE);
+        dense.Set(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
+        dense.Set(D3DRS_ALPHAREF, zwrite ? 190 : 230);
+        if (merged) classBlend(dense);  // unused without blending; kept because the next draw is usually blended too
+        if (SUCCEEDED(issueInto(patchedVs, ps, &c[0][0], &dense))) ++m_statsBlendedGBuffer;
         return true;
     }
+
+    const HRESULT hr = issueInto(patchedVs, ps, &c[0][0], nullptr);
     if (SUCCEEDED(hr)) {
         ++m_statsGBufferDraws;
     }
@@ -1339,13 +1600,12 @@ MeshEntry* RaytracingBridge::GetOrCreateMesh(const DrawCallInfo& d, const MeshKe
 {
     auto it = m_meshes.find(k);
     if (it != m_meshes.end()) return &it->second;
-    m_meshFail = kSkipBudget;
-    if (m_meshesCreatedThisFrame >= static_cast<UINT>(m_maxMeshesPerFrame)) return nullptr;
     m_meshFail = kSkipVbPool;
-
     D3DVERTEXBUFFER_DESC vd;
     if (FAILED(k.vb->GetDesc(&vd))) return nullptr;
     if (!((vd.Pool == D3DPOOL_MANAGED || vd.Pool == D3DPOOL_SYSTEMMEM) && !(vd.Usage & D3DUSAGE_DYNAMIC))) return nullptr;
+    m_meshFail = kSkipBudget;
+    if (m_meshesCreatedThisFrame >= m_meshLimit) { ++m_meshesRefused; return nullptr; }
     const UINT64 vtxStart  = k.vbOffset + static_cast<UINT64>(k.firstVertex) * k.stride;
     const UINT64 vtxBytes  = static_cast<UINT64>(k.numVertices) * k.stride;
     m_meshFail = kSkipRange;
@@ -1398,6 +1658,8 @@ void RaytracingBridge::CaptureInstance(const DrawCallInfo& d, const VsInfo& vi)
 
     const int baseSampler = d.pixelShaderHash ? PsShadowFor(d.pixelShaderHash).base : -1;
     const uint32_t texId = baseSampler >= 0 && baseSampler < 8 ? TextureIdFor(d.textures[baseSampler]) : 0;
+    // With its texture still waiting it would be white in the rays, and the light it gives off would be remembered.
+    if (m_smoothMeshes && !m_newScene && !texId && baseSampler >= 0 && baseSampler < 8 && d.textures[baseSampler] && m_texWaiting.count(d.textures[baseSampler])) return skip(kSkipBudget);
     if (glowDraw && !texId) return skip(kSkipBlend);
     bool  alpha    = false;
     float alphaRef = 0.5f;
@@ -1416,9 +1678,10 @@ void RaytracingBridge::CaptureInstance(const DrawCallInfo& d, const VsInfo& vi)
     if (d.kind == DrawKind::IndexedPrimitive && !d.indexBuffer) return skip(kSkipUP);
     if (!d.vertexDeclaration) return skip(kSkipNoDecl);
 
-    D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1];
-    UINT n = 0;
-    if (FAILED(d.vertexDeclaration->GetDeclaration(el, &n))) return skip(kSkipNoDecl);
+    const Declaration* declaration = DeclarationFor(d.vertexDeclaration);
+    if (!declaration) return skip(kSkipNoDecl);
+    const D3DVERTEXELEMENT9* const el = declaration->el;
+    const UINT n = declaration->n;
     const D3DVERTEXELEMENT9* pos = nullptr;
     for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i)
         if (el[i].Usage == D3DDECLUSAGE_POSITION && el[i].UsageIndex == 0) { pos = &el[i]; break; }
@@ -1500,17 +1763,14 @@ void RaytracingBridge::CaptureInstance(const DrawCallInfo& d, const VsInfo& vi)
     }
     slot->textureId = texId;
     const DWORD cull = d.renderStates ? d.renderStates[D3DRS_CULLMODE] : static_cast<DWORD>(D3DCULL_NONE);
-    UINT gReg = 0, gCnt = 0, gSet = 0;
-    const bool glass = d.pixelShaderHash && m_host->FindShaderConstant(ShaderStage::Pixel, d.pixelShaderHash, "tReflection", &gReg, &gCnt, &gSet) && gSet == 3;
+    const PsShadowInfo* material = d.pixelShaderHash ? &PsShadowFor(d.pixelShaderHash) : nullptr;
+    const bool glass = material && material->reflection;
     slot->flags     = (glass ? br::kInstanceGlass : 0u) | (alpha ? br::kInstanceAlphaTest : 0u) | (cull == D3DCULL_NONE ? br::kInstanceTwoSided : 0u) |
                       (cull == D3DCULL_CW ? br::kInstanceFrontCCW : 0u) | (glowDraw ? br::kInstanceGlow : 0u);
     {
         float em[3] = {0.0f, 0.0f, 0.0f};
-        UINT reg = 0, cnt = 0, set = 0;
-        if (d.pixelShaderHash && m_host->FindShaderConstant(ShaderStage::Pixel, d.pixelShaderHash, "cEmissive_Material", &reg, &cnt, &set) && set == 2)
-            memcpy(em, d.psConstantsF + reg * 4, sizeof(em));
-        else if (d.vertexShaderHash && m_host->FindShaderConstant(ShaderStage::Vertex, d.vertexShaderHash, "cEmissive_Material", &reg, &cnt, &set) && set == 2)
-            memcpy(em, d.vsConstantsF + reg * 4, sizeof(em));
+        if (material && material->emissive >= 0) memcpy(em, d.psConstantsF + material->emissive * 4, sizeof(em));
+        else if (vi.emissive >= 0) memcpy(em, d.vsConstantsF + vi.emissive * 4, sizeof(em));
         const float peak = std::max({em[0], em[1], em[2]});
         if (std::isfinite(peak) && peak >= m_emitLampMin && !glass) {
             const auto q = [&](float v, int bits) { return static_cast<uint32_t>(std::clamp(v / peak, 0.0f, 1.0f) * ((1 << bits) - 1) + 0.5f); };
@@ -1523,14 +1783,67 @@ void RaytracingBridge::CaptureInstance(const DrawCallInfo& d, const VsInfo& vi)
 
 uint32_t RaytracingBridge::TextureIdFor(IDirect3DBaseTexture9* base)
 {
-    if (!base || base->GetType() != D3DRTYPE_TEXTURE) return 0;
-    auto* t = static_cast<IDirect3DTexture9*>(base);
+    if (!base) return 0;
+    auto& recent = m_recentTextures.At(reinterpret_cast<uintptr_t>(base) >> 4);
+    if (recent.used && recent.key == base) return recent.value;
+    auto known = m_frameTexIds.find(base);
+    if (known != m_frameTexIds.end()) {
+        recent = {base, known->second, true};
+        return known->second;
+    }
+    const UINT refused = m_texRefused;
+    const uint32_t id = base->GetType() == D3DRTYPE_TEXTURE ? ResolveTextureId(static_cast<IDirect3DTexture9*>(base)) : 0;
+    if (m_texRefused != refused) m_texWaiting.insert(base);
+    m_frameTexIds.emplace(base, id);
+    base->AddRef();
+    return id;
+}
+
+// SmoothNewMeshes. Walking into a room or past a corner shows dozens of new things at once. The bridge copies, decodes and
+// builds everything it is given in one go, and the next frame waits for that. So: a few per frame, or an eighth of what was
+// asked for, so that the wait stays around eight frames (textures: at most eight per frame, as ever). A thing still waiting is drawn as always; only its part
+// in the rays comes later. A whole new scene is taken at once, as without this: it is behind a loading screen.
+void RaytracingBridge::StreamLimits()
+{
+    if (m_smoothMeshes) {
+        constexpr UINT kScene = 160;
+        const UINT most = static_cast<UINT>(m_maxMeshesPerFrame), meshes = m_meshesCreatedThisFrame + m_meshesRefused,
+                   textures = m_texCreatedThisFrame + m_texRefused;
+        const bool scene = m_lockStep < kLockStepFrames || meshes >= kScene || textures >= kScene;
+        m_newScene  = scene;
+        m_meshLimit = scene ? most : std::min(most, std::max(static_cast<UINT>(m_smoothMeshes), (meshes + 7) / 8));
+        m_texLimit  = scene ? 8u : std::clamp((textures + 7) / 8, 4u, 8u);
+    }
+    m_meshesRefused = m_texRefused = 0;
+}
+
+void RaytracingBridge::ReleaseFrameTextures()
+{
+    for (auto& kv : m_frameTexIds) kv.first->Release();
+    m_frameTexIds.clear();
+    m_texWaiting.clear();
+    m_recentTextures.Clear();
+}
+
+const Declaration* RaytracingBridge::DeclarationFor(IDirect3DVertexDeclaration9* decl)
+{
+    if (m_lastDeclaration && m_lastDeclaration->held.Get() == decl) return m_lastDeclaration;
+    auto it = m_declarations.find(decl);
+    if (it != m_declarations.end()) return m_lastDeclaration = &it->second;
+    Declaration read;
+    if (FAILED(decl->GetDeclaration(read.el, &read.n))) return nullptr;
+    read.held = decl;
+    return &m_declarations.emplace(decl, std::move(read)).first->second;
+}
+
+uint32_t RaytracingBridge::ResolveTextureId(IDirect3DTexture9* t)
+{
     D3DSURFACE_DESC top;
     if (FAILED(t->GetLevelDesc(0, &top))) return 0;
     const TexKey key = {t, top.Width, top.Height, static_cast<UINT>(top.Format)};
     auto it = m_texIds.find(key);
     if (it != m_texIds.end()) return it->second;
-    if (m_texCreatedThisFrame >= 8) return 0;
+    if (m_texCreatedThisFrame >= m_texLimit) { ++m_texRefused; return 0; }
     ++m_texCreatedThisFrame;
 
     uint32_t id = 0;
@@ -1582,9 +1895,10 @@ void RaytracingBridge::CaptureSkinned(const DrawCallInfo& d, const VsInfo& vi)
     if (d.primitiveType != D3DPT_TRIANGLELIST && d.primitiveType != D3DPT_TRIANGLESTRIP) return skip(kSkipPrimType);
     if (m_dynGeoms.size() >= br::kMaxDynamicGeoms) return skip(kSkipFull);
 
-    D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1];
-    UINT n = 0;
-    if (FAILED(d.vertexDeclaration->GetDeclaration(el, &n))) return skip(kSkipNoDecl);
+    const Declaration* declaration = DeclarationFor(d.vertexDeclaration);
+    if (!declaration) return skip(kSkipNoDecl);
+    const D3DVERTEXELEMENT9* const el = declaration->el;
+    const UINT n = declaration->n;
     const D3DVERTEXELEMENT9* pos = nullptr, *wgt = nullptr, *idx = nullptr, *uvEl = nullptr, *colEl = nullptr;
     for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i) {
         if (el[i].UsageIndex != 0) continue;
@@ -1644,6 +1958,10 @@ void RaytracingBridge::CaptureSkinned(const DrawCallInfo& d, const VsInfo& vi)
                     sm.bones[v * 4u + 2] = static_cast<uint16_t>(i4[0] * 765.005859f);
                     sm.bones[v * 4u + 3] = static_cast<uint16_t>(i4[3] * 765.005859f);
                 }
+                static const bool pack=m_host->GetConfigInt("Renderer","PackSkin",1) != 0;
+                if(pack && !pos->Stream && !d.streamSource[1] && !d.streamSource[2] && !d.streamSource[3] &&
+                   !d.minVertexIndex && vd.Pool==D3DPOOL_MANAGED &&
+                   !m_arena.store(m_host->GetDevice9(),k,vp,UINT(vtxBytes),sm.packed)) ++m_arena.errors;
                 k.vb->Unlock();
                 sm.bad = false;
             }
@@ -1655,12 +1973,16 @@ void RaytracingBridge::CaptureSkinned(const DrawCallInfo& d, const VsInfo& vi)
     }
     SkinMesh& sm = it->second;
     sm.lastUsed = d.frameIndex;
+    if(sm.packed.generation==m_arena.generation && !d.minVertexIndex && !d.streamSource[1] &&
+       !d.streamSource[2] && !d.streamSource[3] && d.streamSource[0]==k.vb) m_packed=sm.packed;
     if (sm.bad) return skip(kSkipVbPool);
 
     const size_t posBytes = static_cast<size_t>(k.numVertices) * 12, uvBytes = static_cast<size_t>(k.numVertices) * 8,
                  colBytes = static_cast<size_t>(k.numVertices) * 4;
     const size_t bytes = posBytes + uvBytes + colBytes + sm.tris.size() * 4;
     if (m_dynData.size() + bytes > br::kMaxDynamicBytes) return skip(kSkipTooBig);
+
+    if (IsSecondCharPass(d)) return;  // the first pass already gave the rays this body
 
     const size_t offset = m_dynData.size();
     m_dynData.resize(offset + bytes);
@@ -1672,22 +1994,27 @@ void RaytracingBridge::CaptureSkinned(const DrawCallInfo& d, const VsInfo& vi)
         const float wt[4] = {w[0], w[1], w[2], 1.0f - w[0] - w[1] - w[2]};
         const uint16_t* bi = &sm.bones[v * 4u];
         const float* p = &sm.pos[v * 3u];
-        float acc[3][4] = {};
+        // Same operations in the same order as the scalar form, one matrix row per register.
+        __m128 r0 = _mm_setzero_ps(), r1 = r0, r2 = r0, r3 = r0;
         for (int b = 0; b < 4; ++b) {
             if (wt[b] == 0.0f || bi[b] + 2 >= regs) continue;
             const float* m = bones + bi[b] * 4;
-            for (int row = 0; row < 3; ++row)
-                for (int c = 0; c < 4; ++c) acc[row][c] += wt[b] * m[row * 4 + c];
+            const __m128 weight = _mm_set1_ps(wt[b]);
+            r0 = _mm_add_ps(r0, _mm_mul_ps(weight, _mm_loadu_ps(m)));
+            r1 = _mm_add_ps(r1, _mm_mul_ps(weight, _mm_loadu_ps(m + 4)));
+            r2 = _mm_add_ps(r2, _mm_mul_ps(weight, _mm_loadu_ps(m + 8)));
         }
-        for (int row = 0; row < 3; ++row)
-            out[v * 3 + row] = acc[row][0] * p[0] + acc[row][1] * p[1] + acc[row][2] * p[2] + acc[row][3];
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        __m128 position = _mm_add_ps(_mm_mul_ps(r0, _mm_set1_ps(p[0])), _mm_mul_ps(r1, _mm_set1_ps(p[1])));
+        position = _mm_add_ps(_mm_add_ps(position, _mm_mul_ps(r2, _mm_set1_ps(p[2]))), r3);
+        // The fourth float lands on the next vertex, or on the texture coordinates copied in below.
+        _mm_storeu_ps(out + v * 3, position);
     }
     memcpy(m_dynData.data() + offset + posBytes, sm.uv.data(), uvBytes);
     memcpy(m_dynData.data() + offset + posBytes + uvBytes, sm.colors.data(), colBytes);
     memcpy(m_dynData.data() + offset + posBytes + uvBytes + colBytes, sm.tris.data(), sm.tris.size() * 4);
 
     const int baseSampler = d.pixelShaderHash ? PsShadowFor(d.pixelShaderHash).base : -1;
-    if (IsSecondCharPass(d)) { m_dynData.resize(offset); return; }
     br::DynGeom g  = {};
     g.vertexCount  = k.numVertices;
     g.indexCount   = static_cast<uint32_t>(sm.tris.size());
@@ -1932,17 +2259,25 @@ void RaytracingBridge::CaptureFrameEnd(const FrameInfo& frame)
                 m_capDir.c_str(), m_capDraw, m_capWritten, m_capMissing, m_capNextTex - 1, image ? "saved" : "NOT saved");
 }
 
+namespace {
+struct Phase {
+    LARGE_INTEGER q;
+    ULONG64 cycles;
+    void take() { QueryPerformanceCounter(&q); QueryThreadCycleTime(GetCurrentThread(), &cycles); }
+};
+Phase phases[7];
+}
 DrawResult RaytracingBridge::OnDraw(const DrawCallInfo& d)
 {
     if (!m_enabled) return DrawResult::Continue;
+    if (!m_drawIndex) phases[0].take();
     const uint32_t drawIndex = m_drawIndex++;
 
     const bool zEnable = d.renderStates && d.renderStates[D3DRS_ZENABLE] != D3DZB_FALSE;
     bool       fullRT  = false;
-    if (d.renderTarget0) {
+    if (d.renderTarget0 && d.viewport.Width == m_bbWidth && d.viewport.Height == m_bbHeight) {
         D3DSURFACE_DESC sd;
-        fullRT = SUCCEEDED(d.renderTarget0->GetDesc(&sd)) && sd.Width == m_bbWidth && sd.Height == m_bbHeight &&
-                 d.viewport.Width == sd.Width && d.viewport.Height == sd.Height;
+        fullRT = SUCCEEDED(d.renderTarget0->GetDesc(&sd)) && sd.Width == m_bbWidth && sd.Height == m_bbHeight;
     }
 
     const VsInfo* vi = d.vertexShaderHash ? &VsInfoFor(d.vertexShaderHash) : nullptr;
@@ -1954,6 +2289,7 @@ DrawResult RaytracingBridge::OnDraw(const DrawCallInfo& d)
     if (candidate) RecordPass(d, *vi);
     if (m_capRunning && vi && vi->viewProj >= 0 && fullRT && !CaptureFrameDrawGuarded(d, *vi)) CaptureFrameAbort();
     const bool scene = candidate && (!m_mainRT || d.renderTarget0 == m_mainRT);
+    if (d.frameIndex % 600 == 300) CountDraw(d, vi, scene);
 
     if (m_traceFrame && d.frameIndex == m_traceFrame && drawIndex < 3000)
         m_host->Log(LogLevel::Info, "RTB trace #%u scene=%d z=%d zw=%d rt=%p ds=%p full=%d vs=%016llx vp=%d world=%d prims=%u",
@@ -1996,6 +2332,7 @@ DrawResult RaytracingBridge::OnDraw(const DrawCallInfo& d)
     }
     if (!scene) return DrawResult::Continue;
 
+    if (!m_sceneDraws) phases[1].take();
     if (m_sceneDraws == 0 && m_internal) ClearGBuffer(d.renderTarget0);
     ++m_sceneDraws;
     m_sceneRT = d.renderTarget0;
@@ -2040,6 +2377,7 @@ DrawResult RaytracingBridge::OnDraw(const DrawCallInfo& d)
 
     m_drawIsMirrorFloor = false;
     m_drawMesh = nullptr;
+    m_packed={};
     if (m_orientation >= 0) CaptureInstance(d, *vi);
     if (m_ownCull && m_cullRaster && m_drawMesh) {
         float vpm[4][4];
@@ -2079,9 +2417,55 @@ DrawResult RaytracingBridge::OnDraw(const DrawCallInfo& d)
     return DrawResult::Continue;
 }
 
+void RaytracingBridge::CountDraw(const DrawCallInfo& d, const VsInfo* vi, bool scene)
+{
+    if (!d.renderStates) return;
+    DrawKindKey k;
+    memset(&k, 0, sizeof(k));
+    D3DSURFACE_DESC sd = {};
+    if (d.renderTarget0 && SUCCEEDED(d.renderTarget0->GetDesc(&sd))) { k.rtW = sd.Width; k.rtH = sd.Height; k.format = sd.Format; }
+    k.vs         = d.vertexShaderHash;
+    k.vpW        = d.viewport.Width;
+    k.vpH        = d.viewport.Height;
+    k.scene      = scene;
+    k.z          = d.renderStates[D3DRS_ZENABLE] != D3DZB_FALSE;
+    k.zWrite     = d.renderStates[D3DRS_ZWRITEENABLE] != 0;
+    k.colorWrite = static_cast<uint8_t>(d.renderStates[D3DRS_COLORWRITEENABLE] & 0xF);
+    k.blend      = d.renderStates[D3DRS_ALPHABLENDENABLE] != 0;
+    k.camera     = vi && vi->viewProj >= 0;
+    k.up         = d.kind == DrawKind::PrimitiveUP || d.kind == DrawKind::IndexedPrimitiveUP;
+    for (DrawKindCount& c : m_drawKinds)
+        if (c.key == k) { ++c.draws; c.prims += d.primitiveCount; return; }
+    m_drawKinds.push_back({k, 1, d.primitiveCount});
+}
+
+void RaytracingBridge::ReportDrawKinds()
+{
+    if (m_drawKinds.empty()) return;
+    std::sort(m_drawKinds.begin(), m_drawKinds.end(), [](const DrawKindCount& a, const DrawKindCount& b) { return a.draws > b.draws; });
+    for (size_t i = 0; i < m_drawKinds.size() && i < 24; ++i) {
+        const DrawKindCount& c = m_drawKinds[i];
+        m_host->Log(LogLevel::Info, "RaytracingBridge: draw kind %u draws %llu triangles | %s target %ux%u format %u viewport %ux%u vs=%016llx camera=%u z=%u zwrite=%u colour=%x blend=%u up=%u",
+                    c.draws, static_cast<unsigned long long>(c.prims), c.key.scene ? "world" : "other", c.key.rtW, c.key.rtH, c.key.format, c.key.vpW, c.key.vpH,
+                    static_cast<unsigned long long>(c.key.vs), c.key.camera, c.key.z, c.key.zWrite, c.key.colorWrite, c.key.blend, c.key.up);
+    }
+    m_drawKinds.clear();
+}
+
 void RaytracingBridge::RecordPass(const DrawCallInfo& d, const VsInfo& vi)
 {
     if (m_orientation < 0) return;
+    // IsMirrored has just looked at this draw, so m_lastView is its view.
+    if (m_lastView.pass >= 0 && m_lastView.rt == d.renderTarget0) {
+        Pass& p = m_passes[m_lastView.pass];
+        p.prims += d.primitiveCount;
+        ++p.draws;
+        return;
+    }
+    const auto remember = [&](size_t pass) {
+        m_lastView.pass = static_cast<int>(pass);
+        m_lastView.rt   = d.renderTarget0;
+    };
     float m[4][4];
     ReadMatrix(d.vsConstantsF + vi.viewProj * 4, m);
     auto samePass = [&](const Pass& p) {
@@ -2095,6 +2479,7 @@ void RaytracingBridge::RecordPass(const DrawCallInfo& d, const VsInfo& vi)
         if (samePass(p)) {
             p.prims += d.primitiveCount;
             ++p.draws;
+            remember(static_cast<size_t>(&p - m_passes.data()));
             return;
         }
     if (m_passes.size() >= 16) return;
@@ -2117,6 +2502,7 @@ void RaytracingBridge::RecordPass(const DrawCallInfo& d, const VsInfo& vi)
     p.prims = d.primitiveCount;
     p.draws = 1;
     m_passes.push_back(p);
+    remember(m_passes.size() - 1);
 }
 
 const RaytracingBridge::Pass* RaytracingBridge::MainPass() const
@@ -2315,7 +2701,8 @@ void RaytracingBridge::UpdateClock()
         m_hours += dt * 24.0f / (m_dayMinutes * 60.0f);
     }
 
-    const bool mods = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
+    static const bool noLabKeys = getenv("BULLYRT_TEST_NOKEYS") != nullptr;
+    const bool mods = !noLabKeys && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
     const int keys[4] = {VK_PRIOR, VK_NEXT, VK_END, VK_HOME};
     for (int i = 0; i < 4; ++i) {
         const bool down = mods && (GetAsyncKeyState(keys[i]) & 0x8000);
@@ -2477,11 +2864,30 @@ bool RaytracingBridge::IndependentMasks()
     return m_masksCap == 1;
 }
 
+// A blended surface leaves its class in the G-buffer where it covers the picture. With separate alpha blending the draw
+// of its colour can do that too, so it needs no draw of its own.
+bool RaytracingBridge::CanMergeMarks()
+{
+    if (m_mergeCap < 0) {
+        constexpr DWORD kMisc = D3DPMISCCAPS_INDEPENDENTWRITEMASKS | D3DPMISCCAPS_SEPARATEALPHABLEND | D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING;
+        D3DCAPS9 caps = {};
+        m_mergeCap = m_mergeMarks && SUCCEEDED(m_host->GetDevice9()->GetDeviceCaps(&caps)) && (caps.PrimitiveMiscCaps & kMisc) == kMisc &&
+                     (caps.SrcBlendCaps & D3DPBLENDCAPS_BLENDFACTOR) ? 1 : 0;
+        m_host->Log(LogLevel::Info, "RaytracingBridge: classes of blended surfaces written %s", m_mergeCap ? "with their colour" : "by draws of their own");
+    }
+    return m_mergeCap == 1;
+}
+
 const std::vector<RaytracingBridge::LightRegs>& RaytracingBridge::LightRegsFor(ShaderStage stage, uint64_t hash)
 {
     const uint64_t key = hash ^ (stage == ShaderStage::Pixel ? 0x51ED270B27ull : 0);
+    auto& recent = m_recentLights.At(key);
+    if (recent.used && recent.key == key) return *recent.value;
     auto it = m_lightRegs.find(key);
-    if (it != m_lightRegs.end()) return it->second;
+    if (it != m_lightRegs.end()) {
+        recent = {key, &it->second, true};
+        return it->second;
+    }
     std::vector<LightRegs> out;
     auto reg = [&](const std::string& name) {
         UINT r = 0, c = 0, set = 0;
@@ -2679,13 +3085,22 @@ void RaytracingBridge::GpuListFailed()
 bool RaytracingBridge::IsMirrored(const DrawCallInfo& d, const VsInfo& vi)
 {
     if (m_orientation < 0) return false;
-    float m[4][4];
-    ReadMatrix(d.vsConstantsF + vi.viewProj * 4, m);
-    const double det = m[0][0] * (m[1][1] * m[3][2] - m[1][2] * m[3][1]) - m[0][1] * (m[1][0] * m[3][2] - m[1][2] * m[3][0]) +
-                       m[0][2] * (m[1][0] * m[3][1] - m[1][1] * m[3][0]);
-    if (std::fabs(det) < 1e-9) return false;
-    (det > 0 ? m_handPos : m_handNeg) += d.primitiveCount;
-    const bool mirrored = (det > 0) != (m_handPos > m_handNeg);
+    const float* regs = d.vsConstantsF + vi.viewProj * 4;
+    if (!m_lastView.valid || m_lastView.orientation != m_orientation || memcmp(m_lastView.regs, regs, sizeof(m_lastView.regs)) != 0) {
+        float m[4][4];
+        ReadMatrix(regs, m);
+        const double det = m[0][0] * (m[1][1] * m[3][2] - m[1][2] * m[3][1]) - m[0][1] * (m[1][0] * m[3][2] - m[1][2] * m[3][0]) +
+                           m[0][2] * (m[1][0] * m[3][1] - m[1][1] * m[3][0]);
+        memcpy(m_lastView.regs, regs, sizeof(m_lastView.regs));
+        m_lastView.orientation = m_orientation;
+        m_lastView.hand        = std::fabs(det) < 1e-9 ? 0 : det > 0 ? 1 : -1;
+        m_lastView.pass        = -1;
+        m_lastView.valid       = true;
+    }
+    if (!m_lastView.hand) return false;
+    const bool positive = m_lastView.hand > 0;
+    (positive ? m_handPos : m_handNeg) += d.primitiveCount;
+    const bool mirrored = positive != (m_handPos > m_handNeg);
     if (mirrored) m_mirrorFrame = d.frameIndex;
     if (mirrored && m_mirroredDraws++ == 0)
         m_host->Log(LogLevel::Info, "RaytracingBridge: a reflection is drawn with a mirrored camera: kept out of the ray traced world and view");
@@ -2699,9 +3114,153 @@ void RaytracingBridge::NoteFail(Fail f)
     if (m_fail[f]++ == 0) m_host->Log(LogLevel::Warning, "RaytracingBridge: frame not ray traced: %s", kNames[f]);
 }
 
+const char* RaytracingBridge::WhyShadowMaps()
+{
+    if (!m_enabled || !m_header || m_header->bridgeState != 1) return "bridge not running";
+    if (m_header->rtDisabled) return "ray tracing switched off";
+    if (m_exposureGen != m_header->reserved0) {
+        m_exposureGen   = m_header->reserved0;
+        m_exposureFixed = m_host->GetConfigFloat("Exposure", "Key", 0.0f) == 0.0f;
+    }
+    if (!m_exposureFixed) return "the exposure meter reads the game's picture";
+    if (!m_bridgeCovers) return "BullyRTBridge.exe is older than this extension";
+    if (!m_visValid || m_lockStep < kLockStepFrames || m_shadowGood < kShadowArmFrames) return "waiting for a steady run of traced frames";
+    if (m_process && WaitForSingleObject(m_process, 0) == WAIT_OBJECT_0) return "bridge process gone";
+    return nullptr;
+}
+
+void RaytracingBridge::OnGameFrame()
+{
+    gamelights::FlipFrame();
+    m_shadowAhead = m_shadowVerdict;
+}
+
+bool RaytracingBridge::SkipShadowMapAhead(IDirect3DDevice9* recording, const float* background)
+{
+    ComPtr<IDirect3DSurface9> map;
+    D3DSURFACE_DESC desc = {};
+    const bool known = background[0] == 1.0f && background[1] == 1.0f && background[2] == 1.0f && background[3] == 1.0f &&
+                       SUCCEEDED(recording->GetRenderTarget(0, &map)) && map && SUCCEEDED(map->GetDesc(&desc)) && desc.Format == D3DFMT_R32F &&
+                       desc.Width == desc.Height;
+    if (m_shadowAhead && known) {
+        m_host->RunInOrder([](void* self) {
+            auto* me = static_cast<RaytracingBridge*>(self);
+            me->m_shadowDecided = me->m_shadowSkippedNow = true;
+            me->m_shadowWhy     = nullptr;
+            ++me->m_shadowMapsSkipped;
+            if (!me->WhitenShadowMap(true)) me->m_host->HoldPreviousFrame();  // too late to have it drawn
+        }, this);
+        return true;
+    }
+    m_host->RunInOrder([](void* self) {
+        auto* me = static_cast<RaytracingBridge*>(self);
+        ++me->m_shadowMapsDrawn;
+        if (me->m_shadowDecided) return;
+        me->m_shadowDecided = true;
+        me->m_shadowWhy     = me->WhyShadowMaps();
+        if (!me->m_shadowWhy) me->m_shadowWhy = "the game was a frame ahead, or an unknown target";
+    }, this);
+    return false;
+}
+
+bool RaytracingBridge::SkipShadowMap(const float* background)
+{
+    if (IDirect3DDevice9* recording = m_host->GetRecordingDevice()) return SkipShadowMapAhead(recording, background);
+    if (!m_shadowDecided) {
+        m_shadowDecided = true;
+        m_shadowWhy     = WhyShadowMaps();
+    }
+    if (m_shadowWhy) { ++m_shadowMapsDrawn; return false; }
+
+    if (!WhitenShadowMap(background[0] == 1.0f && background[1] == 1.0f && background[2] == 1.0f && background[3] == 1.0f)) {
+        ++m_shadowMapsDrawn;
+        return false;
+    }
+    ++m_shadowMapsSkipped;
+    m_shadowSkippedNow = true;
+    return true;
+}
+
+// The world's shaders still read the map: it must say "no shadow", never hold the last one drawn. The game clears
+// it to its background colour for this pass; filling it here makes that certain.
+bool RaytracingBridge::WhitenShadowMap(bool white)
+{
+    m_host->RestoreGameState();
+    IDirect3DDevice9* dev = m_host->GetDevice9();
+    ComPtr<IDirect3DSurface9> map;
+    D3DSURFACE_DESC desc = {};
+    if (!white || FAILED(dev->GetRenderTarget(0, &map)) || FAILED(map->GetDesc(&desc)) || desc.Format != D3DFMT_R32F ||
+        desc.Width != desc.Height || FAILED(dev->ColorFill(map.Get(), nullptr, 0xFFFFFFFF))) {
+        if (m_shadowOddTarget++ == 0)
+            m_host->Log(LogLevel::Warning, "RaytracingBridge: a shadow pass on %ux%u format %d (white background %d) is not one that can be left out: drawn",
+                        desc.Width, desc.Height, static_cast<int>(desc.Format), white);
+        return false;
+    }
+    return true;
+}
+
+void RaytracingBridge::EndShadowFrame()
+{
+    const bool traced = m_statsComposited != m_shadowComposited;
+    m_shadowComposited = m_statsComposited;
+    m_shadowGood = traced && m_header && !m_header->rtDisabled ? m_shadowGood + 1 : 0;
+    const uint64_t frame = m_host->GetFrameIndex();
+    if (m_shadowSkippedNow) {
+        ++m_shadowFramesSkipped;
+        if (!traced) {
+            ++m_shadowFramesExposed;
+            m_host->HoldPreviousFrame();
+            if (m_shadowLogs++ < 60)
+                m_host->Log(LogLevel::Warning, "RaytracingBridge: frame %llu was drawn without shadow maps and could not be ray traced: holding previous image until vanilla shadows return",
+                            static_cast<unsigned long long>(frame));
+        }
+    }
+    // A frame that draws no map at all (menus, loading) changes nothing, unless the hook is gone.
+    const bool hooked = gameculling::ShadowMapsHooked();
+    if (m_shadowDecided || (m_shadowOff && !hooked)) {
+        const bool off = m_shadowSkippedNow;
+        if (off != m_shadowOff) {
+            if (!off) ++m_shadowReturns;
+            if (m_shadowLogs++ < 60)
+                m_host->Log(LogLevel::Info, "RaytracingBridge: game shadow maps %s from frame %llu%s%s", off ? "left out" : "drawn again", static_cast<unsigned long long>(frame),
+                            off ? "" : ": ", off ? "" : !hooked ? "ray tracing disabled, the game's table is restored" : m_shadowWhy ? m_shadowWhy : "unknown target");
+            m_shadowOff = off;
+        }
+    }
+    m_shadowDecided = m_shadowSkippedNow = false;
+    m_shadowWhy = nullptr;
+    if (m_host->GetRecordingDevice()) m_shadowVerdict = WhyShadowMaps() == nullptr;
+}
+
+// Lab only: ARC_TEST and BULLYRT_TEST_SHADOWSKIP=<frame N>. The bridge switches ray tracing off at N and on at N + 120, as F9
+// does; here a frame already drawn without shadow maps fails at N + 600, and the bridge is given up in one at N + 1200.
+bool RaytracingBridge::TestShadowFailure()
+{
+    static const char* const script = getenv("ARC_TEST") ? getenv("BULLYRT_TEST_SHADOWSKIP") : nullptr;
+    static const uint64_t at = script ? _strtoui64(script, nullptr, 10) : 0;
+    if (!at || !m_shadowSkippedNow) return false;
+    if (m_shadowTestStage == 0 && m_frameId >= at + 600) {
+        m_shadowTestStage = 1;
+        m_host->Log(LogLevel::Info, "RaytracingBridge: lab: frame %llu fails late", static_cast<unsigned long long>(m_host->GetFrameIndex()));
+        m_lockStep = 0;
+        NoteFail(kFailLate);
+        return true;
+    }
+    if (m_shadowTestStage == 1 && m_frameId >= at + 1200) {
+        m_shadowTestStage = 2;
+        m_host->Log(LogLevel::Info, "RaytracingBridge: lab: bridge given up in frame %llu", static_cast<unsigned long long>(m_host->GetFrameIndex()));
+        Disable("lab test");
+        return true;
+    }
+    return false;
+}
+
 bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* depth)
 {
     if (!m_enabled) return false;
+    if (TestShadowFailure()) return false;
+    m_host->RestoreGameState();
+    phases[2].take();
     if (const Pass* main = MainPass()) {
         memcpy(m_viewProj, main->viewProj, sizeof(m_viewProj));
         memcpy(m_camera, main->camera, sizeof(m_camera));
@@ -2709,14 +3268,38 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
         target = main->rt;
         depth  = main->ds;
     }
+    m_lab.Begin();
     if (!target || !depth || !m_haveCamera) { NoteFail(kFailCamera); return false; }
     auto waitFor = [&](auto&& condition, DWORD ms) {
         const ULONGLONG end = GetTickCount64() + ms;
+        if (m_smoothMeshes) {
+            // Turning in a circle keeps a processor from those we wait for. Short waits still do, long ones sleep.
+            static const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            LARGE_INTEGER hz, start, now;
+            QueryPerformanceFrequency(&hz);
+            QueryPerformanceCounter(&start);
+            while (!condition() && m_enabled && GetTickCount64() < end) {
+                QueryPerformanceCounter(&now);
+                LARGE_INTEGER due;
+                due.QuadPart = -3000;  // 0.3 ms
+                if (timer && now.QuadPart - start.QuadPart > hz.QuadPart / 2500 && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(timer, 5);
+                else
+                    SwitchToThread();
+            }
+            return condition();
+        }
         while (!condition() && m_enabled && GetTickCount64() < end) SwitchToThread();
         return condition();
     };
-    if (m_header->bridgeState != 1 && !waitFor([&] { return m_header->bridgeState == 1; }, 6000)) {
+    // A cold driver cache can take seconds to compile the initial pipelines.
+    // Let the game render normally while the bridge prepares the first frame.
+    if (m_header->bridgeState != 1) {
         NoteFail(kFailBridge);
+        return false;
+    }
+    if (m_frameId && !m_header->completedFrame) {
+        NoteFail(kFailLate);
         return false;
     }
 
@@ -2745,33 +3328,75 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
 
     ID3D12CommandQueue* queue = m_host->GetD3D12Queue();
     ID3D12GraphicsCommandList* cl = nullptr;
+    D3D12_RESOURCE_BARRIER barriers[12];
+    UINT                   barrierCount = 0;
+    auto flushBarriers = [&]() {
+        if (barrierCount) cl->ResourceBarrier(barrierCount, barriers);
+        barrierCount = 0;
+    };
     auto barrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b) {
-        D3D12_RESOURCE_BARRIER x = {};
+        if (barrierCount == std::size(barriers)) flushBarriers();
+        D3D12_RESOURCE_BARRIER& x = barriers[barrierCount++];
+        x                        = {};
         x.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         x.Transition.pResource   = r;
         x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         x.Transition.StateBefore = a;
         x.Transition.StateAfter  = b;
-        cl->ResourceBarrier(1, &x);
     };
     const D3D12_RESOURCE_STATES kCommon = D3D12_RESOURCE_STATE_COMMON, kSrc = D3D12_RESOURCE_STATE_COPY_SOURCE,
                                 kDst = D3D12_RESOURCE_STATE_COPY_DEST;
 
     const uint64_t frame = m_frameId + 1;
+    phases[3].take();
     const uint32_t slot  = static_cast<uint32_t>(frame & 1);
     br::FrameSlot& s     = m_header->slots[slot];
-    if (!waitFor([&] { return s.state == br::kSlotFree; }, 250)) {
+    // At most one frame waits on the bridge, so that letting go of the CPU wait below does not pile up input delay.
+    const bool overlapped = m_lockStep >= kLockStepFrames;
+    // Without shadow maps the game's own picture is no substitute: a slow bridge is worth a longer wait. A dead one
+    // ends the wait at once (m_enabled).
+    const DWORD patience = m_shadowSkippedNow ? kShadowPatienceMs : 250;
+    // Before the wait: this also hands in what a frame that was never presented left behind, and the bridge may be waiting for that.
+    const bool canSplice = overlapped && m_host->SpliceReady(target);
+    LARGE_INTEGER slotFrom, slotTo, slotHz;
+    QueryPerformanceFrequency(&slotHz);
+    QueryPerformanceCounter(&slotFrom);
+    if (!waitFor([&] { return s.state == br::kSlotFree && (!overlapped || m_header->completedFrame + 1 >= frame); }, patience)) {
         NoteFail(kFailSlot);
         return false;
     }
     s.state = br::kSlotWriting;
+    m_lab.Done(SubmitLab::kSlotWait);
+    QueryPerformanceCounter(&slotTo);
+    if (const double waited = (slotTo.QuadPart - slotFrom.QuadPart) * 1000.0 / slotHz.QuadPart; overlapped && waited > 6.0) {
+        static int logged = 0;
+        if (logged++ < 200)
+            m_host->Log(LogLevel::Info, "RaytracingBridge: frame %llu waited %.1f ms for the bridge; the one before gave it %u meshes, %u textures, %u KB",
+                        m_host->GetFrameIndex(), waited, m_sentMeshes, m_sentTextures, m_sentKb);
+    }
+
+    // The game's draws need not be translated yet: the lists go into the stream behind them (V6). As above, only
+    // once the bridge has proven itself.
+    ID3D12Resource* vis = nullptr;
+    ComPtr<ID3D12Resource> res12[5];
+    bool spliced = canSplice;
+    if (spliced) {
+        res12[0] = m_host->PinResource(depth);
+        for (int i = 0; i < 3; ++i) res12[2 + i] = m_host->PinResource(m_gbufTex[i].Get());
+        vis = m_host->PinResource(m_visTex.Get());
+        spliced = vis && res12[0] && res12[2] && res12[3] && res12[4];
+        if (!spliced) for (auto& r : res12) r.Reset();
+    }
+    m_lab.Done(SubmitLab::kFirstUnwrap);
 
     IDirect3DResource9* res9[5] = {depth, target, m_gbufTex[0].Get(), m_gbufTex[1].Get(), m_gbufTex[2].Get()};
-    ComPtr<ID3D12Resource> res12[5];
     int unwrapped = 0;
-    for (; unwrapped < 5; ++unwrapped)
+    for (; !spliced && unwrapped < 5; ++unwrapped) {
         if (FAILED(m_host->UnwrapResource(res9[unwrapped], &res12[unwrapped]))) break;
-    bool ok = unwrapped == 5 && res12[0]->GetDesc().SampleDesc.Count == 1 && EnsureDepthCopy(res12[0]->GetDesc());
+        if (unwrapped == 0) m_lab.Done(SubmitLab::kFirstUnwrap);
+    }
+    m_lab.Done(SubmitLab::kOtherUnwraps);
+    bool ok = (spliced || unwrapped == 5) && res12[0]->GetDesc().SampleDesc.Count == 1 && EnsureDepthCopy(res12[0]->GetDesc());
 
     if (ok) {
         ID3D12Device* dev = m_host->GetD3D12Device();
@@ -2783,14 +3408,25 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
         srvGpu.ptr += static_cast<UINT64>(base) * m_srvInc;
         rtv.ptr    += static_cast<SIZE_T>(base) * m_rtvInc;
 
-        cl = m_host->BeginCommandList();
+        cl = spliced ? m_host->BeginSplicedList() : m_host->BeginCommandList();
+        if (!cl) {
+            s.state = br::kSlotFree;
+            for (int i = unwrapped - 1; i >= 0; --i) {
+                m_host->DeferredRelease(res12[i].Detach());
+                m_host->ReturnResource(res9[i]);
+            }
+            GpuListFailed();
+            return false;
+        }
         barrier(res12[0].Get(), kCommon, kSrc);
         barrier(m_depthCopy.Get(), kCommon, kDst);
+        flushBarriers();
         cl->CopyResource(m_depthCopy.Get(), res12[0].Get());
         barrier(res12[0].Get(), kSrc, kCommon);
         const D3D12_RESOURCE_STATES depthRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_DEPTH_READ;
         barrier(m_depthCopy.Get(), kDst, depthRead);
         barrier(m_sharedDepth[slot].Get(), kCommon, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        flushBarriers();
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
         sv.ViewDimension           = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -2822,14 +3458,57 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
 
         ID3D12Resource* src[4] = {res12[2].Get(), res12[3].Get(), res12[4].Get(), res12[1].Get()};
         ID3D12Resource* dst[4] = {m_sharedNormal[slot].Get(), m_sharedAlbedo[slot].Get(), m_sharedOpaque[slot].Get(), m_sharedColor[slot].Get()};
-        for (int i = 0; i < 4; ++i) {
+        const int copies = spliced ? 3 : 4;  // the target is copied where its marker is
+        for (int i = 0; i < copies; ++i) {
             barrier(src[i], kCommon, kSrc);
             barrier(dst[i], kCommon, kDst);
+        }
+        flushBarriers();
+        for (int i = 0; i < copies; ++i) {
             cl->CopyResource(dst[i], src[i]);
             barrier(src[i], kSrc, kCommon);
             barrier(dst[i], kDst, kCommon);
         }
-        if (!m_host->ExecuteCommandList(cl)) {
+        flushBarriers();
+        m_lab.Done(SubmitLab::kRecord);
+        const uint64_t ready = ++m_gameValue;
+        if (spliced) {
+            SpliceJob job;
+            job.resources[0]  = res12[0].Get();
+            for (int i = 0; i < 3; ++i) job.resources[1 + i] = res12[2 + i].Get();
+            job.resources[4]  = vis;
+            job.resourceCount = 5;
+            job.copyOfSurface = m_sharedColor[slot].Get();
+            job.before        = cl;
+            job.signal        = m_fenceGame.Get();
+            job.signalValue   = ready;
+            job.wait          = m_fenceBridge.Get();
+            job.waitValue     = frame;
+            job.after         = m_host->BeginSplicedList();
+            job.done          = m_fenceGame.Get();
+            job.doneValue     = ready + 1;
+            job.keepNext      = m_shadowSkippedNow;  // the previous image rather than one without shadows
+            if (!job.after) {
+                m_host->DiscardSplicedList(cl);
+                s.state = br::kSlotFree;
+                GpuListFailed();
+                return false;
+            }
+            cl = job.after;
+            barrier(m_sharedOutput[slot].Get(), kCommon, kSrc);
+            barrier(vis, kCommon, kDst);
+            flushBarriers();
+            cl->CopyResource(vis, m_sharedOutput[slot].Get());
+            barrier(vis, kDst, kCommon);
+            barrier(m_sharedOutput[slot].Get(), kSrc, kCommon);
+            flushBarriers();
+            m_gameValue = ready + 1;
+            if (!m_host->Splice(target, job)) {
+                s.state = br::kSlotFree;
+                GpuListFailed();
+                return false;
+            }
+        } else if (!m_host->ExecuteCommandList(cl)) {
             ok = false;
             s.state = br::kSlotFree;
             for (int i = unwrapped - 1; i >= 0; --i) {
@@ -2839,8 +3518,8 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
             GpuListFailed();
             return false;
         }
-        const uint64_t ready = ++m_gameValue;
-        queue->Signal(m_fenceGame.Get(), ready);
+        if (!spliced) queue->Signal(m_fenceGame.Get(), ready);
+        m_lab.Done(SubmitLab::kExecute);
 
         s.frameId         = frame;
         s.gameFenceValue  = ready;
@@ -2853,7 +3532,8 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
         s.tanSunRadius    = m_sunAngle;
         s.width           = m_width;
         s.height          = m_height;
-        s.effects         = br::kEffectSunShadow;
+        if (s.effects & br::kEffectTracesWithoutMaps) m_bridgeCovers = true;
+        s.effects         = br::kEffectSunShadow | (m_shadowSkippedNow ? br::kEffectNoShadowMaps : 0u);
         for (int i = 0; i < 3; ++i) {
             s.sunColor[i] = (m_haveSmoothLight ? m_smoothSunColor[i] : 1.0f) * m_sunIntensity;
             s.skyColor[i] = (m_haveSmoothLight ? m_smoothSkyColor[i] : 0.5f) * m_skyIntensity;
@@ -2917,14 +3597,14 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
             std::vector<uint8_t>().swap(m.data);
         }
         s.meshOpCount = ops;
+        m_sentMeshes = ops; m_sentTextures = texOps; m_sentKb = static_cast<uint32_t>(used >> 10);
 
         const uint64_t now = m_host->GetFrameIndex();
         const float r2 = m_retainRadius * m_retainRadius;
         uint32_t ni = 0;
-        uint32_t drawnNow = 0;
-        for (const auto& kv : m_meshes)
-            for (const MeshEntry::Placed& pl : kv.second.placed) if (pl.lastSeen == now) ++drawnNow;
-        const bool worldDrawn = drawnNow >= 1;
+        bool worldDrawn = false;
+        for (auto it = m_meshes.begin(); it != m_meshes.end() && !worldDrawn; ++it)
+            for (const MeshEntry::Placed& pl : it->second.placed) if (pl.lastSeen == now) { worldDrawn = true; break; }
         for (auto& kv : m_meshes) {
             MeshEntry& m = kv.second;
             if (!m.sent) continue;
@@ -2987,36 +3667,56 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
     } else {
         s.state = br::kSlotFree;
     }
+    m_lab.Done(SubmitLab::kFill);
 
     for (int i = unwrapped - 1; i >= 0; --i) {
         m_host->DeferredRelease(res12[i].Detach());
         m_host->ReturnResource(res9[i]);
     }
+    m_lab.Done(SubmitLab::kReturn);
     if (!ok) {
         NoteFail(kFailHandoff);
         m_host->Log(LogLevel::Trace, "RaytracingBridge: hand-off failed, %d/5 resources unwrapped", unwrapped);
         return false;
     }
 
-    const uint64_t done = waitFor([&] { return m_header->completedFrame >= frame; }, m_visValid ? 250 : 4000) ? m_header->completedFrame : 0;
-    if (done < frame) { NoteFail(kFailLate); return false; }
+    phases[4].take();
+    // On a cold shader cache Arc can compile the first ray queries for several seconds.
+    // Keep rendering the original scene during that work.
+    // Once enough frames have come back in lock step, only the GPU queue waits below: the image shown is still this
+    // frame's. If the bridge dies, the watchdog signals the fence.
+    if (!overlapped) {
+        const uint64_t done = waitFor([&] { return m_header->completedFrame >= frame; }, m_shadowSkippedNow ? kShadowPatienceMs : m_visValid ? 250 : 100) ? m_header->completedFrame : 0;
+        if (done < frame) { m_lockStep = 0; NoteFail(kFailLate); return false; }
+        if (++m_lockStep == kLockStepFrames) m_host->Log(LogLevel::Info, "RaytracingBridge: the game no longer waits for the bridge on the CPU");
+    }
     const uint32_t slotC = static_cast<uint32_t>(frame & 1);
+    m_lab.Done(SubmitLab::kBridgeWait);
     ComPtr<ID3D12Resource> vis12;
-    if (FAILED(m_host->UnwrapResource(m_visTex.Get(), &vis12))) { NoteFail(kFailStretch); return false; }
+    if (!spliced && FAILED(m_host->UnwrapResource(m_visTex.Get(), &vis12))) { NoteFail(kFailStretch); return false; }
+    m_lab.Done(SubmitLab::kOutputUnwrap);
+    bool copied = true;
+    if (!spliced) {
     queue->Wait(m_fenceBridge.Get(), frame);
     cl = m_host->BeginCommandList();
     barrier(m_sharedOutput[slotC].Get(), kCommon, kSrc);
     barrier(vis12.Get(), kCommon, kDst);
+    flushBarriers();
     cl->CopyResource(vis12.Get(), m_sharedOutput[slotC].Get());
     barrier(vis12.Get(), kDst, kCommon);
     barrier(m_sharedOutput[slotC].Get(), kSrc, kCommon);
-    const bool copied = m_host->ExecuteCommandList(cl) != 0;
-    const uint64_t released = ++m_gameValue;
-    queue->Signal(m_fenceGame.Get(), released);
-    m_outputFree[slotC] = released;
+    flushBarriers();
+    copied = m_host->ExecuteCommandList(cl) != 0;
+    queue->Signal(m_fenceGame.Get(), ++m_gameValue);
+    }
+    m_outputFree[slotC] = m_gameValue;
     m_lastConsumed      = frame;
-    m_host->DeferredRelease(vis12.Detach());
-    m_host->ReturnResource(m_visTex.Get());
+    m_lab.Done(SubmitLab::kOutputList);
+    if (!spliced) {
+        m_host->DeferredRelease(vis12.Detach());
+        m_host->ReturnResource(m_visTex.Get());
+    }
+    m_lab.Done(SubmitLab::kOutputReturn);
     if (!copied) {
         GpuListFailed();
         return false;
@@ -3035,7 +3735,10 @@ bool RaytracingBridge::Composite(IDirect3DSurface9* target, IDirect3DSurface9* d
         NoteFail(kFailStretch);
         return false;
     }
+    m_lab.Done(SubmitLab::kStretch);
+    m_lab.Row(m_host->GetFrameIndex(), m_sceneDraws, {m_statsGBufferDraws, m_statsBlendedGBuffer, m_marksMerged, m_marksDrawn});
     if (m_tracing) TracePixels("scene after RT", target);
+    phases[5].take();
     if (!m_visValid) m_host->Log(LogLevel::Info, "RaytracingBridge: first RTX frame ready");
     m_visValid = true;
     return true;
@@ -3150,6 +3853,7 @@ void RaytracingBridge::EndFrame()
                             p.rt == m_mainRT ? " MAIN" : "", p.draws, static_cast<unsigned long long>(p.prims), p.camera[0], p.camera[1], p.camera[2]);
         }
         m_passes.clear();
+        m_lastView.valid = false;
     }
     if (m_sceneDraws > 0 && m_orientation >= 0) {
         memcpy(m_prevViewProj, m_viewProj, sizeof(m_prevViewProj));
@@ -3218,6 +3922,9 @@ void RaytracingBridge::EndFrame()
     m_dynDrawsLast = m_dynGeoms.size();
     m_dynData.clear();
     m_dynGeoms.clear();
+    ReleaseFrameTextures();
+    ReportDrawKinds();
+    StreamLimits();
     m_texCreatedThisFrame = 0;
     m_prevRunsAtLastScene    = m_runsAtLastScene;
     m_runs = m_runsAtLastScene = 0;
@@ -3264,8 +3971,10 @@ void RaytracingBridge::OnCopySurface(IDirect3DSurface9* source, IDirect3DSurface
 
 void RaytracingBridge::OnPresent(const FrameInfo& frame)
 {
+    if (!m_host->GetRecordingDevice()) gamelights::FlipFrame();  // else OnGameFrame has
     gamelights::EndFrame();
     menu::Frame(m_host->GetDevice9());
+    m_host->SetSynchronous(menu::Open());  // the window's messages reach the menu on the game's thread
     if (m_tracing) {
         TraceFlush();
         TracePixels("composed target at Present", m_traceSurface);
@@ -3286,9 +3995,66 @@ void RaytracingBridge::OnPresent(const FrameInfo& frame)
         m_composited = true;
         if (Composite(m_sceneRT, m_sceneDS)) ++m_statsComposited;
     }
-    if (++m_statsFrames % 600 == 0 && m_enabled && m_header) {
+    EndShadowFrame();
+    if(m_statsFrames%200==0) m_host->Log(LogLevel::Info,"SkinArena packed %u draws %u errors %u generation %u bytes %u/%u",m_arena.packed,m_arena.draws,m_arena.errors,m_arena.generation,m_arena.v,m_arena.i);
+    phases[6].take();
+    static FILE* stages = getenv("ARC_LIVE") ? fopen("stages.csv","w") : nullptr;
+    if (stages) {
+        static LARGE_INTEGER hz = []{LARGE_INTEGER f;QueryPerformanceFrequency(&f);return f;}();
+        static Phase prev = phases[6];
+        fprintf(stages,"%llu",m_statsFrames+1);
+        for (const auto& phase : phases) {
+            fprintf(stages,",%.4f,%llu",(phase.q.QuadPart-prev.q.QuadPart)*1000.0/hz.QuadPart,phase.cycles-prev.cycles);
+            prev=phase;
+        }
+        fprintf(stages,",%lld,%lld,%lld\n",phases[0].q.QuadPart,phases[5].q.QuadPart,hz.QuadPart);
+        if (!(m_statsFrames % 30)) fflush(stages);
+    }
+    ++m_statsFrames;
+    static const bool benchmark = getenv("ARC_TEST") != nullptr;
+    static FILE* live = benchmark && getenv("ARC_LIVE") ? fopen("live.csv", "w") : nullptr;
+    if (live) {
+        float hour = -1;
+        ReadGameClock(hour);
+        static const bool nightTest = getenv("ARC_NIGHT_TEST") != nullptr;
+        static bool changed = false;
+        if (nightTest && !changed && m_camera[0]>300.9 && m_camera[0]<301.1 && m_sceneDraws>800 && hour>8 && hour<9) {
+            WriteGameClock(22.0f);
+            changed=true;
+        }
+        static FILE* pose = getenv("ARC_POSE") ? fopen("poses.csv", "w") : nullptr;
+        if (pose && m_camera[0]>265 && m_camera[0]<302 && m_camera[1]<-69 && m_camera[1]>-79) {
+            for (const auto& g : m_dynGeoms) {
+                if (g.vertexCount < 80) continue;
+                const float* v = reinterpret_cast<const float*>(m_dynData.data() + g.dataOffset);
+                const float dx = v[0]-m_camera[0], dy = v[1]-m_camera[1];
+                if (dx > -1.0f || dx < -6.5f || fabsf(dy) > 1.6f) continue;
+                fprintf(pose,"%llu,%u,%u,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",m_statsFrames,g.vertexCount,g.textureId,
+                        v[0],v[1],v[2],v[45],v[46],v[47]);
+            }
+            if (m_statsFrames % 30 == 0) fflush(pose);
+        }
+        float nearest = 1e9f, point[3] = {};
+        unsigned vertices = 0;
+        for (const auto& g : m_dynGeoms) {
+            if (g.vertexCount < 100) continue;
+            const float* v = reinterpret_cast<const float*>(m_dynData.data() + g.dataOffset);
+            const float x = v[0]-m_camera[0], y = v[1]-m_camera[1], z = v[2]-m_camera[2];
+            float dsq = x*x+y*y+z*z;
+            if (dsq < nearest) { nearest = dsq; memcpy(point, v, sizeof(point)); vertices = g.vertexCount; }
+        }
+        fprintf(live, "%llu,%llu,%llu,%.6f,%.4f,%.4f,%.4f,%u,%zu,%u,%.4f,%.4f,%.4f\n",
+                m_statsFrames, m_statsComposited, GetTickCount64(), hour, m_camera[0], m_camera[1], m_camera[2],
+                static_cast<unsigned>(m_sceneDraws), m_dynGeoms.size(), vertices, point[0], point[1], point[2]);
+        if (!(m_statsFrames % 10)) fflush(live);
+    }
+    if (benchmark && m_statsFrames % 200 == 0)
+        m_host->Log(LogLevel::Info, "Benchmark: %llu/%llu frames ray traced", m_statsComposited, m_statsFrames);
+    if (m_statsFrames % 600 == 0 && m_enabled && m_header) {
         m_host->Log(LogLevel::Info, "RaytracingBridge: left out of the one material: no normal %llu, other blend %llu, masks %llu, no depth %llu, no shader %llu",
                     m_litSkip[0], m_litSkip[1], m_litSkip[2], m_litSkip[3], m_litSkip[4]);
+        m_host->Log(LogLevel::Info, "RaytracingBridge: classes of blended surfaces: %llu written with the colour, %llu by a draw of their own",
+                    static_cast<unsigned long long>(m_marksMerged), static_cast<unsigned long long>(m_marksDrawn));
         if (m_ownCull)
             m_host->Log(LogLevel::Info, "RaytracingBridge: culling: game frustum off, %llu draws off the view not rasterized, %llu drawn (600 frames)",
                         m_cullSkipped, m_cullKept);
@@ -3299,6 +4065,8 @@ void RaytracingBridge::OnPresent(const FrameInfo& frame)
                         gs.coronas, gs.objectCoronas, gs.pointLights, gs.lamps, m_lightsSent, (ReadGameLightState() >> 8) & 0xff);
         }
         m_cullSkipped = m_cullKept = 0;
+        m_host->Log(LogLevel::Info, "RaytracingBridge: game shadow maps: %llu left out, %llu drawn (%llu on an unknown target) | %llu frames without them, %llu of those not ray traced | came back %llu times",
+                    m_shadowMapsSkipped, m_shadowMapsDrawn, m_shadowOddTarget, m_shadowFramesSkipped, m_shadowFramesExposed, m_shadowReturns);
         m_host->Log(LogLevel::Info,
                     "RaytracingBridge: %llu/%llu frames ray traced | not traced: camera %llu, bridge %llu, generation %llu, resources %llu, slot %llu, hand-off %llu, late %llu, write %llu | ended by a copy %llu, by a depth clear %llu, 3D draws after composition %llu, matrices without a camera %llu | hidden by the game in view (LOD) %llu, mirrored draws %llu | game lights %zu known, %u traced | %llu G-buffer draws + %llu blended (%llu shaders patched, %llu rejected) | %u meshes, %u instances | %.2f ms GPU (bridge)",
                     m_statsComposited, m_statsFrames, m_fail[kFailCamera], m_fail[kFailBridge], m_fail[kFailGeneration], m_fail[kFailResources], m_fail[kFailSlot],
@@ -3324,7 +4092,7 @@ void RaytracingBridge::OnPresent(const FrameInfo& frame)
     }
     {
         if (m_capRunning) CaptureFrameEnd(frame);
-        const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F12) & 0x8000);
+        const bool down = !benchmark && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_F12) & 0x8000);
         static const char* const atEnv = getenv("BULLYRT_FRAME_AT");
         const bool atFrame = atEnv && frame.frameIndex == static_cast<uint64_t>(_atoi64(atEnv));
         if (m_capRequest.empty()) {

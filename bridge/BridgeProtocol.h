@@ -18,7 +18,10 @@ constexpr uint64_t kSlotDataBytes     = 16ull * 1024 * 1024;
 
 enum : uint32_t { kSlotFree = 0, kSlotWriting = 1, kSlotReady = 2, kSlotProcessing = 3 };
 enum : uint32_t { kMeshCreate = 1, kMeshDestroy = 2 };
-enum : uint32_t { kEffectAO = 1u << 0, kEffectSunShadow = 1u << 1 };
+enum : uint32_t { kEffectAO = 1u << 0, kEffectSunShadow = 1u << 1,
+                    // Set by the game: it drew no shadow maps this frame, so its own picture must not be shown. The bridge
+                    // traces such a frame even if ray tracing was switched off since. Set by the bridge: it does so.
+                    kEffectNoShadowMaps = 1u << 2, kEffectTracesWithoutMaps = 1u << 3 };
 enum : uint32_t { kInstanceAlphaTest = 1u << 0, kInstanceTwoSided = 1u << 1, kInstanceFrontCCW = 1u << 2, kInstanceGlass = 1u << 3, kInstanceGlow = 1u << 4, kInstanceMirror = 1u << 5,
                     kInstanceGameLamp = 1u << 6 };
 constexpr uint32_t kInstanceEmissiveShift = 8;

@@ -25,7 +25,7 @@ constexpr int kMaxCoronas = 1024, kMaxPoints = 512;
 Corona   g_cor[2][kMaxCoronas];
 Point    g_pt[2][kMaxPoints];
 uint32_t g_corCount[2] = {}, g_ptCount[2] = {};
-int      g_fill = 0;
+int      g_fill = 0, g_done = 1;
 uint32_t g_seen[4096];
 
 uint8_t* g_stubs = nullptr;
@@ -242,14 +242,19 @@ void Configure(float power, float reach, float carPower)
     g_carPower = std::clamp(carPower, 0.0f, 100.0f);
 }
 
-void EndFrame()
+void FlipFrame()
 {
     if (!g_active) return;
-    const int done = g_fill;
+    g_done = g_fill;
     g_fill ^= 1;
     g_corCount[g_fill] = g_ptCount[g_fill] = 0;
     memset(g_seen, 0, sizeof(g_seen));
+}
 
+void EndFrame()
+{
+    if (!g_active) return;
+    const int done = g_done;
     g_lamps.clear();
     Stats st;
     const Corona* cor = g_cor[done];

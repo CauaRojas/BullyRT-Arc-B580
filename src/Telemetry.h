@@ -11,14 +11,18 @@ enum Bucket { kDrawTotal, kDrawHook, kOther, kCreate, kBucketCount };
 
 extern long long g_ticks[kBucketCount];
 extern long long g_draws;
+extern bool g_enabled;
 
 void Init();
 void OnPresent(LARGE_INTEGER start, LARGE_INTEGER afterPipeline, LARGE_INTEGER afterLimit, LARGE_INTEGER end, HRESULT presentResult);
 
 class Scope {
 public:
-    explicit Scope(Bucket b) : m_bucket(b) { QueryPerformanceCounter(&m_start); }
+    explicit Scope(Bucket b) : m_bucket(g_enabled ? b : kBucketCount) {
+        if (m_bucket != kBucketCount) QueryPerformanceCounter(&m_start);
+    }
     ~Scope() {
+        if (m_bucket == kBucketCount) return;
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         g_ticks[m_bucket] += now.QuadPart - m_start.QuadPart;

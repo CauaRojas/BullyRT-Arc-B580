@@ -1,3 +1,4 @@
+#include "Common.h"
 #include "Telemetry.h"
 #include "Config.h"
 #include <psapi.h>
@@ -14,10 +15,11 @@ namespace bdx12 { namespace telemetry {
 
 long long g_ticks[kBucketCount] = {};
 long long g_draws = 0;
+bool g_enabled = false;
 
 namespace {
 
-bool          g_enabled = false, g_started = false;
+bool          g_started = false;
 FILE*         g_file = nullptr;
 double        g_toMs = 0.0;
 long long     g_prevEnd = 0;
@@ -219,6 +221,52 @@ void Init()
 void OnPresent(LARGE_INTEGER start, LARGE_INTEGER afterPipeline, LARGE_INTEGER afterLimit, LARGE_INTEGER end, HRESULT presentResult)
 {
     if (!g_started) Start();
+    // Test60 only. No sampler thread or screen capture. One buffered row per frame.
+    if (!g_enabled && !GetConfig().backgroundTest) {
+        static FILE* frames = [] {
+            FILE* fp = nullptr;
+            if (_wfopen_s(&fp, (GameDirectory() + L"Test60-frames.csv").c_str(), L"w") != 0) return fp;
+            fprintf(fp, "uptime_ms,frame_ms,present_ms,result\n");
+            return fp;
+        }();
+        static LARGE_INTEGER hz = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+        static unsigned rows = 0;
+        if (frames && g_prevEnd) {
+            fprintf(frames, "%llu,%.3f,%.3f,%08lx\n", GetTickCount64(),
+                    (end.QuadPart - g_prevEnd) * 1000.0 / hz.QuadPart,
+                    (end.QuadPart - afterLimit.QuadPart) * 1000.0 / hz.QuadPart, presentResult);
+            if (++rows % 300 == 0) fflush(frames);
+        }
+        g_prevEnd = end.QuadPart;
+        return;
+    }
+    if (!g_enabled && GetConfig().backgroundTest) {
+        static FILE* raw = fopen("frame-times.csv", "w");
+        static FILE* timing = fopen("cpu.csv","w");
+        static ULONG64 prevCycles=0;
+        static DWORD prevFaults=0;
+        static unsigned idx=0;
+        static LARGE_INTEGER hz = []{LARGE_INTEGER f; QueryPerformanceFrequency(&f);return f;}();
+        ULONG64 cycles=0;
+        QueryThreadCycleTime(GetCurrentThread(),&cycles);
+        PROCESS_MEMORY_COUNTERS pm={};
+        GetProcessMemoryInfo(GetCurrentProcess(),&pm,sizeof(pm));
+        if (timing && g_prevEnd) {
+            fprintf(timing,"%u,%.5f,%.5f,%.5f,%llu,%lu,%zu,%lld\n",++idx,(start.QuadPart-g_prevEnd)*1000.0/hz.QuadPart,
+                (afterPipeline.QuadPart-start.QuadPart)*1000.0/hz.QuadPart,(end.QuadPart-afterLimit.QuadPart)*1000.0/hz.QuadPart,
+                cycles-prevCycles,pm.PageFaultCount-prevFaults,pm.WorkingSetSize/1048576,end.QuadPart);
+            if (!(idx%30)) fflush(timing);
+        }
+        prevCycles=cycles; prevFaults=pm.PageFaultCount;
+        static LARGE_INTEGER frequency = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+        static unsigned n = 0;
+        if (raw && g_prevEnd) {
+            fprintf(raw, "%u,%.5f,0,0,%lld,%08lx\n", ++n, (end.QuadPart-g_prevEnd)*1000.0/frequency.QuadPart, g_draws-g_lastDraws, presentResult);
+            if (n % 30 == 0) fflush(raw);
+        }
+        g_lastDraws = g_draws;
+        g_prevEnd = end.QuadPart;
+    }
     if (!g_enabled) return;
     InterlockedExchange64(&g_lastPresentTick, static_cast<LONG64>(GetTickCount64()));
     if (presentResult != S_OK) { ++g_badPresents; g_lastBadPresent = presentResult; }
@@ -242,6 +290,12 @@ void OnPresent(LARGE_INTEGER start, LARGE_INTEGER afterPipeline, LARGE_INTEGER a
     const double limit    = (afterLimit.QuadPart - afterPipeline.QuadPart) * g_toMs;
     const double present  = (end.QuadPart - afterLimit.QuadPart) * g_toMs;
     const double game     = before - bucket[kDrawTotal] - bucket[kOther] - bucket[kCreate];
+    static FILE* samples = GetConfig().backgroundTest ? fopen("frame-times.csv", "w") : nullptr;
+    if (samples) {
+        static unsigned number = 0;
+        fprintf(samples, "%u,%.4f,%.4f,%.4f,%lld,%08lx\n", ++number, frame, pipeline, present, draws, presentResult);
+        if (number % 60 == 0) fflush(samples);
+    }
     g_prevEnd = end.QuadPart;
 
     ++g_win.frames;

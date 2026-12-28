@@ -15,16 +15,20 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <execution>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "BridgeProtocol.h"
+#include "IngestPools.h"
 
 extern "C" { __declspec(dllexport) extern const UINT D3D12SDKVersion = 620; }
 extern "C" { __declspec(dllexport) extern const char* D3D12SDKPath = ".\\D3D12\\"; }
 #include "RTX_CSTrace.h"
 #include "RTX_CSComposite.h"
+#include "RTX_CSCompositeArc.h"
 #include "RTX_CSExposure.h"
 #include "RTX_CSVolRestir.h"
 #include "RTX_CSFroxel.h"
@@ -274,6 +278,7 @@ struct FrameConstants {
     float    fixCol[768][4];
     uint32_t fixCells[1024];
     uint32_t fixList[4096];
+    float originalGrade[4];
 };
 static_assert(sizeof(FrameConstants) <= kFrameCbStride, "constant buffer stride");
 
@@ -324,6 +329,8 @@ private:
     struct Mesh {
         ComPtr<ID3D12Resource> blas;
         ComPtr<ID3D12Resource> attr;
+        IngestSlice            blasSlice, attrSlice;  // with IngestPools, instead of the two above
+        D3D12_GPU_VIRTUAL_ADDRESS structure = 0;
         uint32_t               attrIndex = 0;
         uint32_t               vertexCount = 0;
     };
@@ -358,8 +365,9 @@ private:
     bool m_haveRoomSun = false;
     float m_gameArea = -1.0f, m_gameHour = -1.0f, m_gameLightPower = 1.0f, m_gameLightAmbient = 1.0f, m_gameDaylight = 0.0f, m_roomSunOn = 1.0f, m_roomSunPower = 3.0f, m_decalGlow = 1.8f, m_decalLight = 0.35f, m_sharcAccumulate = 32.0f, m_sharcStale = 64.0f, m_windowsPerRay = 128.0f;
     void LoadGameLights();
-    bool UseGameLights(FrameConstants& fc, const FrameSlot& s);
+    bool UseGameLights(FrameConstants& fc, const FrameSlot& s, const bool* replaced);
     float m_expoSettings[4] = {0.0f, 0.5f, 8.0f, 0.04f}, m_lampTint[3] = {1.0f, 0.97f, 0.9f};
+    float m_originalGrade = 0.f;
     float m_windowLight[3] = {16.0f, 15.0f, 12.5f}, m_sunTint[3] = {1.0f, 0.95f, 0.85f};
     int m_optVolumetric = 1, m_optVolKey = 0, m_optRT = 1, m_optReflections = 1, m_optSunShadows = 1, m_optLocalShadows = 1, m_optLighting = 2;
     bool m_optKeyDown[5] = {}, m_f9Down = false;
@@ -379,12 +387,14 @@ private:
     struct Pending {
         uint32_t               meshId;
         ComPtr<ID3D12Resource> upload;
+        IngestSlice            slice;  // with IngestPools, instead of `upload`
         uint32_t               vertexCount, indexCount;
         uint64_t               bytes;
     };
     struct PendingTexture {
         uint32_t               id;
         ComPtr<ID3D12Resource> upload, texture;
+        IngestSlice            slice;  // with IngestPools, instead of `upload`
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
     };
     struct GeomRecord {
@@ -415,7 +425,7 @@ private:
         h.ptr += static_cast<UINT64>(i) * m_heapInc;
         return h;
     }
-    void CreateRawSrv(ID3D12Resource* buffer, UINT64 bytes, UINT attrIndex);
+    void CreateRawSrv(ID3D12Resource* buffer, UINT64 bytes, UINT attrIndex, UINT64 offset = 0);
     struct Retired {
         ComPtr<ID3D12Resource> res;
         uint64_t               fence;
@@ -432,6 +442,30 @@ private:
     bool EnsureTlas();
     void Retire(ComPtr<ID3D12Resource> r) { m_retired.push_back({std::move(r), m_internalValue + 1}); }
     void CollectRetired();
+
+    // IngestPools=1. See IngestPools.h.
+    struct RetiredSlice { BufferPool* pool; IngestSlice slice; uint64_t fence; };
+    std::unique_ptr<IngestPools> m_pools;
+    std::deque<RetiredSlice>     m_retiredSlices;
+    void Retire(BufferPool& pool, const IngestSlice& s) { if (s) m_retiredSlices.push_back({&pool, s, m_internalValue + 1}); }
+    void AnalyseTexture(const TexOp& op, const uint8_t* src, CpuTex& ct);
+    void RecordTextures(ID3D12GraphicsCommandList4* cl);
+    void RecordMeshes(ID3D12GraphicsCommandList4* cl);
+
+    // IngestLog=1. What a slot with new things in it cost on this thread, in either mode.
+    struct IngestTimes { double meshCopy, decode, textures, wait, record, retire, total; uint32_t meshes, destroyed, texOps; uint64_t bytes; };
+    bool          m_ingestLog = false;
+    uint32_t      m_ingestLogged = 0;
+    LARGE_INTEGER m_ingestHz = {};
+    double IngestMs(LARGE_INTEGER& since) const
+    {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const double ms = (now.QuadPart - since.QuadPart) * 1000.0 / m_ingestHz.QuadPart;
+        since = now;
+        return ms;
+    }
+    void ReportIngest(uint64_t frame, const IngestTimes& t);
     std::wstring Name(const wchar_t* what) const { return m_mappingName + L"_" + what; }
 
     std::wstring                 m_mappingName;
@@ -633,6 +667,7 @@ private:
     ComPtr<ID3D12Resource>       m_timestampReadback;
     uint64_t                     m_timestampFreq = 0;
     static constexpr UINT        kGpuMarks = 8;
+    static constexpr UINT        kStampBytes = kGpuMarks * sizeof(uint64_t);
     double                       m_gpuSum[kGpuMarks] = {}, m_gpuTotal = 0.0, m_gpuWorst = 0.0, m_gpuWorstParts[kGpuMarks] = {};
     uint32_t                     m_gpuFrames = 0, m_paceOver40 = 0, m_paceOver100 = 0;
     volatile double              m_telGpu[kGpuMarks] = {}, m_telGpuMax = 0.0, m_telSlotMs = 0.0, m_telSlotMax = 0.0, m_telListWaitMs = 0.0;
@@ -812,7 +847,10 @@ bool Bridge::Init(const std::wstring& mappingName)
             Fail("trace PSO failed");
         return false;
     }
-    pd.CS = {g_RTX_CSComposite, sizeof(g_RTX_CSComposite)};
+    const bool arcComposite = GetPrivateProfileIntW(L"RTOptions", L"ArcComposite", 0, (g_dir + L"..\\..\\BullyDX12.ini").c_str()) != 0;
+    Log("Shadow reconstruction: %s", arcComposite ? "Arc (filtered)" : "full-resolution edge rays");
+    if (arcComposite) pd.CS = {g_RTX_CSCompositeArc, sizeof(g_RTX_CSCompositeArc)};
+    else pd.CS = {g_RTX_CSComposite, sizeof(g_RTX_CSComposite)};
     if (FAILED(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&m_compositePso)))) { Fail("composite PSO failed"); return false; }
     pd.CS = {g_RTX_CSSharcUpdate, sizeof(g_RTX_CSSharcUpdate)};
     if (FAILED(m_device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&m_sharcUpdatePso)))) { Fail("SHaRC update PSO failed"); return false; }
@@ -874,10 +912,27 @@ bool Bridge::Init(const std::wstring& mappingName)
 
     D3D12_QUERY_HEAP_DESC qh = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kGpuMarks, 0};
     m_device->CreateQueryHeap(&qh, IID_PPV_ARGS(&m_timestamps));
-    m_timestampReadback = CreateBuffer(m_device.Get(), kGpuMarks * 8 * 3, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+    m_timestampReadback = CreateBuffer(m_device.Get(), kStampBytes * 3, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
                                        D3D12_RESOURCE_STATE_COPY_DEST);
 
     if (!EnsureTlas()) return false;
+
+    {
+        const std::wstring ini = g_dir + L"..\\..\\BullyDX12.ini";
+        QueryPerformanceFrequency(&m_ingestHz);
+        m_ingestLog = GetPrivateProfileIntW(L"RaytracingBridge", L"IngestLog", 0, ini.c_str()) != 0;
+        if (GetPrivateProfileIntW(L"RaytracingBridge", L"IngestPools", 0, ini.c_str()) != 0) {
+            m_pools = std::make_unique<IngestPools>();
+            if (m_pools->Init(m_device.Get())) {
+                m_pools->Start();
+                Log("Ingest pools: on, %llu MB set aside", static_cast<unsigned long long>((m_pools->upload.Bytes() + m_pools->structures.Bytes() + m_pools->scratch.Bytes() +
+                    m_pools->attributes.Bytes() + m_pools->textures.Bytes()) >> 20));
+            } else {
+                m_pools.reset();
+                Log("Ingest pools: the memory could not be set aside; every mesh makes its own resources, as before");
+            }
+        }
+    }
 
     strncpy_s(h.bridgeMessage, "running", _TRUNCATE);
     MemoryBarrier();
@@ -886,12 +941,13 @@ bool Bridge::Init(const std::wstring& mappingName)
     return true;
 }
 
-void Bridge::CreateRawSrv(ID3D12Resource* buffer, UINT64 bytes, UINT attrIndex)
+void Bridge::CreateRawSrv(ID3D12Resource* buffer, UINT64 bytes, UINT attrIndex, UINT64 offset)
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
     v.Format                  = DXGI_FORMAT_R32_TYPELESS;
     v.ViewDimension           = D3D12_SRV_DIMENSION_BUFFER;
     v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Buffer.FirstElement     = offset / 4;
     v.Buffer.NumElements      = static_cast<UINT>(bytes / 4);
     v.Buffer.Flags            = D3D12_BUFFER_SRV_FLAG_RAW;
     m_device->CreateShaderResourceView(buffer, &v, HeapCpu(kAttrBase + attrIndex));
@@ -1129,6 +1185,146 @@ void Bridge::CollectRetired()
 {
     const uint64_t done = m_internalFence->GetCompletedValue();
     while (!m_retired.empty() && m_retired.front().fence <= done) m_retired.pop_front();
+    while (!m_retiredSlices.empty() && m_retiredSlices.front().fence <= done) {
+        m_retiredSlices.front().pool->Free(m_retiredSlices.front().slice);
+        m_retiredSlices.pop_front();
+    }
+    if (m_pools) m_pools->Maintain();
+}
+
+void Bridge::AnalyseTexture(const TexOp& op, const uint8_t* src, CpuTex& ct)
+{
+    DecodeTexture(op, src, ct);
+    uint32_t hs = 2166136261u;
+    for (uint8_t byte : ct.rgba) hs = (hs ^ byte) * 16777619u;
+    uint8_t maxAlpha = 0;
+    for (size_t ai = 3; ai < ct.rgba.size(); ai += 4) maxAlpha = std::max(maxAlpha, ct.rgba[ai]);
+    ct.veil = !ct.rgba.empty() && maxAlpha < 100;
+    ct.hash = hs;
+}
+
+void Bridge::RecordTextures(ID3D12GraphicsCommandList4* cl)
+{
+    std::vector<D3D12_RESOURCE_BARRIER> ready;
+    ready.reserve(m_pendingTextures.size());
+    for (PendingTexture& pt : m_pendingTextures) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
+        dst.pResource = pt.texture.Get();
+        dst.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = pt.slice.resource;
+        src.Type      = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint = pt.footprint;
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource   = pt.texture.Get();
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        ready.push_back(b);
+        Retire(m_pools->upload, pt.slice);
+    }
+    if (!ready.empty()) cl->ResourceBarrier(static_cast<UINT>(ready.size()), ready.data());
+    m_pendingTextures.clear();
+}
+
+// The same structures from the same data as the loop it stands in for, in the same command list. The builds share no memory
+// and come first, so nothing makes the GPU finish one before it starts the next.
+void Bridge::RecordMeshes(ID3D12GraphicsCommandList4* cl)
+{
+    struct Copy { IngestSlice from, to; uint64_t bytes; };
+    std::vector<Copy> copies;
+    std::vector<D3D12_RESOURCE_BARRIER> barriers;
+    copies.reserve(m_pending.size());
+    for (const Pending& p : m_pending) {
+        D3D12_RAYTRACING_GEOMETRY_DESC g       = {};
+        g.Type                                 = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        g.Flags                                = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
+        g.Triangles.VertexBuffer.StartAddress  = p.slice.address;
+        g.Triangles.VertexBuffer.StrideInBytes = 12;
+        g.Triangles.VertexFormat               = DXGI_FORMAT_R32G32B32_FLOAT;
+        g.Triangles.VertexCount                = p.vertexCount;
+        g.Triangles.IndexBuffer                = p.slice.address + static_cast<UINT64>(p.vertexCount) * 24;
+        g.Triangles.IndexFormat                = DXGI_FORMAT_R32_UINT;
+        g.Triangles.IndexCount                 = p.indexCount;
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS in = {};
+        in.Type           = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        in.Flags          = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        in.NumDescs       = 1;
+        in.DescsLayout    = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        in.pGeometryDescs = &g;
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO pre = {};
+        m_device->GetRaytracingAccelerationStructurePrebuildInfo(&in, &pre);
+
+        Retire(m_pools->upload, p.slice);
+        if (!pre.ResultDataMaxSizeInBytes || m_freeAttrs.empty()) continue;
+        const IngestSlice as = m_pools->structures.Alloc(pre.ResultDataMaxSizeInBytes), scratch = m_pools->scratch.Alloc(pre.ScratchDataSizeInBytes),
+                          attr = m_pools->attributes.Alloc(p.bytes);
+        Retire(m_pools->scratch, scratch);
+        if (!as || !scratch || !attr) {
+            Log("Ingest pools: no memory for mesh %u (%u vertices)", p.meshId, p.vertexCount);
+            Retire(m_pools->structures, as);
+            Retire(m_pools->attributes, attr);
+            continue;
+        }
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC b = {};
+        b.Inputs                           = in;
+        b.DestAccelerationStructureData    = as.address;
+        b.ScratchAccelerationStructureData = scratch.address;
+        cl->BuildRaytracingAccelerationStructure(&b, 0, nullptr);
+
+        copies.push_back({p.slice, attr, p.bytes});
+        const uint32_t attrIndex = m_freeAttrs.back();
+        m_freeAttrs.pop_back();
+        CreateRawSrv(attr.resource, p.bytes, attrIndex, attr.offset);
+
+        Mesh& mesh = m_meshes[p.meshId];
+        Retire(m_pools->structures, mesh.blasSlice);  // an id given twice; the bridge never saw one
+        Retire(m_pools->attributes, mesh.attrSlice);
+        if (mesh.attrIndex) m_freedAttrs.push_back({mesh.attrIndex, m_internalValue + 1});
+        mesh.blasSlice   = as;
+        mesh.attrSlice   = attr;
+        mesh.structure   = as.address;
+        mesh.attrIndex   = attrIndex;
+        mesh.vertexCount = p.vertexCount;
+    }
+    m_pending.clear();
+    if (copies.empty()) return;
+
+    for (const Copy& c : copies) {
+        if (std::any_of(barriers.begin(), barriers.end(), [&](const D3D12_RESOURCE_BARRIER& b) { return b.Transition.pResource == c.to.resource; })) continue;
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type                   = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource   = c.to.resource;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;  // buffers fall back to it after every command list
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_COPY_DEST;
+        barriers.push_back(b);
+    }
+    cl->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    for (const Copy& c : copies) cl->CopyBufferRegion(c.to.resource, c.to.offset, c.from.resource, c.from.offset, c.bytes);
+    for (D3D12_RESOURCE_BARRIER& b : barriers) {
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter  = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    }
+    cl->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+}
+
+void Bridge::ReportIngest(uint64_t frame, const IngestTimes& t)
+{
+    if (!m_ingestLog || !(t.meshes + t.destroyed + t.texOps) || t.total < 3.0 || m_ingestLogged >= 1000) return;
+    ++m_ingestLogged;
+    Log("Ingest (%s) frame %llu: %u meshes, %u gone, %u textures, %llu KB | %.2f ms = mesh copy %.2f, decode %.2f, make textures %.2f, wait for the GPU %.2f, make and record %.2f, retire %.2f, the rest %.2f",
+        m_pools ? "pools" : "single", static_cast<unsigned long long>(frame), t.meshes, t.destroyed, t.texOps, static_cast<unsigned long long>(t.bytes >> 10), t.total,
+        t.meshCopy, t.decode, t.textures, t.wait, t.record, t.retire, t.total - t.meshCopy - t.decode - t.textures - t.wait - t.record - t.retire);
+    if (m_pools)
+        Log("Ingest pools: free of all, MB: upload %llu/%llu structures %llu/%llu scratch %llu/%llu attributes %llu/%llu, textures %llu; blocks made late %u",
+            static_cast<unsigned long long>(m_pools->upload.FreeBytes() >> 20), static_cast<unsigned long long>(m_pools->upload.Bytes() >> 20),
+            static_cast<unsigned long long>(m_pools->structures.FreeBytes() >> 20), static_cast<unsigned long long>(m_pools->structures.Bytes() >> 20),
+            static_cast<unsigned long long>(m_pools->scratch.FreeBytes() >> 20), static_cast<unsigned long long>(m_pools->scratch.Bytes() >> 20),
+            static_cast<unsigned long long>(m_pools->attributes.FreeBytes() >> 20), static_cast<unsigned long long>(m_pools->attributes.Bytes() >> 20),
+            static_cast<unsigned long long>(m_pools->textures.Bytes() >> 20),
+            m_pools->upload.Late() + m_pools->structures.Late() + m_pools->scratch.Late() + m_pools->attributes.Late() + m_pools->textures.Late());
 }
 
 bool Bridge::ProcessSlot(FrameSlot& s)
@@ -1137,14 +1333,24 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     if (h.reserved0 != m_settingsGen) { m_settingsGen = h.reserved0; m_settingsRead = false; }
     const uint32_t slot = s.slotIndex & 1;
     const uint8_t* data = m_view + h.slotDataOffset[slot];
+    IngestTimes times = {};
+    LARGE_INTEGER ingestStart, ingestMark;
+    QueryPerformanceCounter(&ingestStart);
+    ingestMark = ingestStart;
 
     for (uint32_t i = 0; i < std::min(s.meshOpCount, kMaxMeshOps); ++i) {
         const MeshOp& op = s.meshOps[i];
         if (op.type == kMeshDestroy) {
             auto it = m_meshes.find(op.meshId);
             if (it != m_meshes.end()) {
-                Retire(std::move(it->second.blas));
-                Retire(std::move(it->second.attr));
+                if (m_pools) {
+                    Retire(m_pools->structures, it->second.blasSlice);
+                    Retire(m_pools->attributes, it->second.attrSlice);
+                } else {
+                    Retire(std::move(it->second.blas));
+                    Retire(std::move(it->second.attr));
+                }
+                ++times.destroyed;
                 if (it->second.attrIndex) m_freedAttrs.push_back({it->second.attrIndex, m_internalValue + 1});
                 m_meshes.erase(it);
             }
@@ -1154,12 +1360,21 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         if (op.type != kMeshCreate || op.vertexCount == 0 || op.indexCount < 3) continue;
         const uint64_t bytes = static_cast<uint64_t>(op.vertexCount) * 24 + static_cast<uint64_t>(op.indexCount) * 4;
         if (op.dataOffset + bytes > kSlotDataBytes) continue;
-        ComPtr<ID3D12Resource> up = CreateBuffer(m_device.Get(), bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
-                                                 D3D12_RESOURCE_STATE_GENERIC_READ);
-        void* dst = nullptr;
-        if (!up || FAILED(up->Map(0, nullptr, &dst))) continue;
-        memcpy(dst, data + op.dataOffset, static_cast<size_t>(bytes));
-        up->Unmap(0, nullptr);
+        ComPtr<ID3D12Resource> up;
+        IngestSlice slice;
+        if (m_pools) {
+            slice = m_pools->upload.Alloc(bytes);
+            if (!slice) continue;
+            memcpy(slice.mapped, data + op.dataOffset, static_cast<size_t>(bytes));
+        } else {
+            up = CreateBuffer(m_device.Get(), bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* dst = nullptr;
+            if (!up || FAILED(up->Map(0, nullptr, &dst))) continue;
+            memcpy(dst, data + op.dataOffset, static_cast<size_t>(bytes));
+            up->Unmap(0, nullptr);
+        }
+        ++times.meshes;
+        times.bytes += bytes;
         {
             CpuMesh& cm = m_cpuMeshes[op.meshId];
             const float* src = reinterpret_cast<const float*>(data + op.dataOffset);
@@ -1170,24 +1385,38 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             const uint32_t* ix = reinterpret_cast<const uint32_t*>(data + op.dataOffset + static_cast<uint64_t>(op.vertexCount) * 24);
             cm.idx.assign(ix, ix + op.indexCount);
         }
-        m_pending.push_back({op.meshId, up, op.vertexCount, op.indexCount, bytes});
+        m_pending.push_back({op.meshId, up, slice, op.vertexCount, op.indexCount, bytes});
+    }
+    times.meshCopy = IngestMs(ingestMark);
+
+    // Each texture is read on its own; only what it is found to be goes into anything shared, further down and in order.
+    bool analysed = false;
+    if (m_pools && s.texOpCount > 1) {
+        struct Work { const TexOp* op; CpuTex* ct; };
+        std::vector<Work> work;
+        analysed = true;
+        for (uint32_t i = 0; i < std::min(s.texOpCount, kMaxTexOps); ++i) {
+            const TexOp& op = s.texOps[i];
+            if (op.dataOffset + static_cast<uint64_t>(op.rowBytes) * op.rows > kSlotDataBytes) continue;
+            CpuTex* const ct = &m_cpuTex[op.id];
+            for (const Work& w : work) if (w.ct == ct) analysed = false;
+            work.push_back({&op, ct});
+        }
+        if (analysed)
+            std::for_each(std::execution::par, work.begin(), work.end(), [&](const Work& w) { AnalyseTexture(*w.op, data + w.op->dataOffset, *w.ct); });
+        times.decode += IngestMs(ingestMark);
     }
 
     for (uint32_t i = 0; i < std::min(s.texOpCount, kMaxTexOps); ++i) {
+        ++times.texOps;
+        times.textures += IngestMs(ingestMark);
         const TexOp& op = s.texOps[i];
         if (op.dataOffset + static_cast<uint64_t>(op.rowBytes) * op.rows <= kSlotDataBytes)
         {
             CpuTex& ct = m_cpuTex[op.id];
-            DecodeTexture(op, data + op.dataOffset, ct);
+            if (!analysed) AnalyseTexture(op, data + op.dataOffset, ct);
             if (!m_materialsLoaded) LoadMaterials();
-            uint32_t hs = 2166136261u;
-            for (uint8_t byte : ct.rgba) hs = (hs ^ byte) * 16777619u;
-            {
-                uint8_t maxAlpha = 0;
-                for (size_t ai = 3; ai < ct.rgba.size(); ai += 4) maxAlpha = std::max(maxAlpha, ct.rgba[ai]);
-                ct.veil = !ct.rgba.empty() && maxAlpha < 100;
-            }
-            ct.hash = hs;
+            const uint32_t hs = ct.hash;
             auto mat = m_materials.find(hs);
             if (mat != m_materials.end()) {
                 ct.emissive = mat->second.emissive; ct.lampPower = mat->second.lampPower;
@@ -1210,6 +1439,8 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             }
             if (g_header && op.id < kMaxTexMaterials) g_header->texEmissive[op.id] = ct.glass ? static_cast<uint8_t>(255) : ct.mirror ? static_cast<uint8_t>(252) : static_cast<uint8_t>(std::min(ct.emissive * 8.0f, 250.0f));
         }
+        times.decode += IngestMs(ingestMark);
+        times.bytes += static_cast<uint64_t>(op.rowBytes) * op.rows;
         if (m_textures.size() >= kMaxTextures || op.dataOffset + static_cast<uint64_t>(op.rowBytes) * op.rows > kSlotDataBytes) continue;
         D3D12_RESOURCE_DESC td = {};
         td.Dimension        = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1225,15 +1456,23 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         m_device->GetCopyableFootprints(&td, 0, 1, 0, &pt.footprint, nullptr, nullptr, &total);
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-        if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pt.texture))))
+        if (m_pools) pt.texture = m_pools->textures.Create(td);
+        if (!pt.texture && FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&pt.texture))))
             continue;
-        pt.upload = CreateBuffer(m_device.Get(), total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
         uint8_t* dst = nullptr;
-        if (!pt.upload || FAILED(pt.upload->Map(0, nullptr, reinterpret_cast<void**>(&dst)))) continue;
+        if (m_pools) {
+            pt.slice = m_pools->upload.Alloc(total);
+            if (!pt.slice) continue;
+            dst = pt.slice.mapped;
+        } else {
+            pt.upload = CreateBuffer(m_device.Get(), total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            if (!pt.upload || FAILED(pt.upload->Map(0, nullptr, reinterpret_cast<void**>(&dst)))) continue;
+        }
         for (UINT r = 0; r < op.rows; ++r)
             memcpy(dst + pt.footprint.Offset + static_cast<UINT64>(r) * pt.footprint.Footprint.RowPitch,
                    data + op.dataOffset + static_cast<UINT64>(r) * op.rowBytes, op.rowBytes);
-        pt.upload->Unmap(0, nullptr);
+        if (m_pools) pt.footprint.Offset += pt.slice.offset;
+        else pt.upload->Unmap(0, nullptr);
         const int32_t slotIndex = static_cast<int32_t>(m_textures.size());
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
         sv.Format                  = td.Format;
@@ -1245,6 +1484,8 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         m_textureSlots[op.id] = slotIndex;
         m_pendingTextures.push_back(std::move(pt));
     }
+
+    times.textures += IngestMs(ingestMark);
 
     const UINT cur = m_listIndex;
     std::vector<DynGeom> dyn(s.dynamicGeoms, s.dynamicGeoms + std::min(s.dynamicGeomCount, kMaxDynamicGeoms));
@@ -1258,6 +1499,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
                 m_internalFence->SetEventOnCompletion(m_lists[cur].fence, m_internalEvent);
                 WaitForSingleObject(m_internalEvent, 5000);
             }
+            times.wait += IngestMs(ingestMark);
             memcpy(m_dynMapped[cur], data, static_cast<size_t>(last));
         }
     }
@@ -1402,6 +1644,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     }
 
     FrameConstants fc = {};
+    bool traced = m_optRT != 0;
     memcpy(fc.viewProj, s.viewProj, sizeof(fc.viewProj));
     if (!Invert4x4(s.viewProj, fc.invViewProj)) memset(fc.invViewProj, 0, sizeof(fc.invViewProj));
     memcpy(fc.prevViewProj, m_havePrev ? m_prevViewProj : s.viewProj, sizeof(fc.prevViewProj));
@@ -1466,6 +1709,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             }
         }
         if (!m_catalogRead) LoadLampCatalog();
+        bool replaced[kMaxLights] = {};
         std::vector<Fix> fixtures;
         if (m_catalogPower > 0.0f && !m_catalog.empty()) {
             const uint32_t state = s.reserved2;
@@ -1474,7 +1718,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             const bool night = m_lampsOn > m_lampsOff ? (hour >= m_lampsOn || hour < m_lampsOff) : (hour >= m_lampsOn && hour < m_lampsOff);
             const uint64_t now = GetTickCount64();
             const uint32_t sentLamps = ((state >> 24) & 1u) ? std::min<uint32_t>(s.lightCount, kMaxLights) : 0u;
-            bool replaced[kMaxLights] = {};
+
             for (CatalogLamp& l : m_catalog) {
                 if (area >= 0 && l.area != area) continue;
                 if ((l.flags & 1u) && !night) continue;
@@ -1588,7 +1832,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             static uint64_t s_gridLog = 0;
             if (nf && (s_gridLog++ % 1800) == 0) Log("Fixtures traced: %u lit around the camera, %u grid entries, up to %u reach one cell (%d kept)", nf, used, longest, kPerCell);
         }
-        const bool realLights = UseGameLights(fc, s);
+        const bool realLights = UseGameLights(fc, s, replaced);
         const uint32_t gameLights = static_cast<uint32_t>(fc.lightCount);
         for (const Inst& in : instances) {
             if (!in.textureId) continue;
@@ -1613,7 +1857,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
                 }
             }
             const float daylight = 1.0f - s.atmosphere[3];
-            if (isWindow && (daylight <= 0.01f || m_windowPower <= 0.f)) continue;
+            if (isWindow && (daylight <= 0.01f || m_windowPower <= 0.f || m_windowsPerRay == 0.f)) continue;
             const float lampOn = ti->second.night ? std::clamp((s.atmosphere[3] - 0.15f) / 0.45f, 0.0f, 1.0f) : 1.0f;
             if (lampOn <= 0.0f) continue;
             for (const LampCluster& lc : LampClustersOf(in.meshId, in.textureId)) {
@@ -1699,6 +1943,8 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             fc.portalInfo[0] = static_cast<float>(np);
             fc.portalInfo[1] = m_windowPower;
             fc.portalInfo[2] = m_windowsPerRay;
+            // With zero direct samples, reuse diffuse rays that reach a pane.
+            fc.portalInfo[3] = m_windowsPerRay == 0.f ? std::max(0.f, m_windowPower) * (1.f - s.atmosphere[3]) : 0.f;
             for (uint32_t i = 0; i < np; ++i) {
                 memcpy(fc.portalC[i], portals[i].c, sizeof(portals[i].c));
                 memcpy(fc.portalU[i], portals[i].u, sizeof(portals[i].u));
@@ -1750,7 +1996,9 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         memcpy(fc.windowLight, m_windowLight, sizeof(m_windowLight));
         for (int j = 0; j < 3; ++j) fc.sunColor[j] *= 1.0f + (m_sunTint[j] - 1.0f) * (1.0f - s.atmosphere[3]);
         UpdateOptions();
-        fc.options = (m_optReflections ? 1u : 0u) | (m_optSunShadows ? 2u : 0u) | (m_optLocalShadows ? 4u : 0u) | (static_cast<uint32_t>(m_optLighting) << 3) | (m_optRT ? 32u : 0u) | (m_optVolumetric ? 64u : 0u);
+        s.effects |= kEffectTracesWithoutMaps;
+        traced = m_optRT || (s.effects & kEffectNoShadowMaps) != 0;
+        fc.options = (m_optReflections ? 1u : 0u) | (m_optSunShadows ? 2u : 0u) | (m_optLocalShadows ? 4u : 0u) | (static_cast<uint32_t>(m_optLighting) << 3) | (traced ? 32u : 0u) | (m_optVolumetric ? 64u : 0u);
         fc.osd[0] = GetTickCount64() < m_osdUntil ? 1.0f : 0.0f;
         fc.osd[1] = m_roomFill;
         memcpy(fc.fog, m_fog, sizeof(fc.fog));
@@ -1797,6 +2045,161 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         fc.bounce[2] = m_beamsOutside;
         fc.bounce[3] = m_lampFalloff;
         fc.windowLight[3] = m_imageGain;
+        // Balance room sunlight separately from visibility at night. Atmosphere.w
+        // follows dusk and dawn, so the correction never switches on the hour.
+        const float dark = std::clamp(s.atmosphere[3], 0.f, 1.f);
+        const auto blend = [dark](float day, float night) { return day + (night - day) * dark; };
+        float sunScale = 1.f;
+        // Limit outdoor fill in enclosed spaces. Only scale RGB, leaving the
+        // fixture normal packed into fixCol.w and the window sampling intact.
+        const auto interior = [&](float amount, float daylight, float lamps, float ambient) {
+            if (amount <= 0.f || fc.fixInfo[0] < 1.f) return;
+            const float outside = 1.f + amount * (daylight - 1.f);
+            const float power = 1.f + amount * (lamps - 1.f);
+            for (int c = 0; c < 3; ++c) {
+                fc.sunColor[c] *= outside;
+                fc.skyColor[c] *= outside;
+            }
+            for (int i = 0; i < static_cast<int>(fc.fixInfo[0]); ++i)
+                for (int c = 0; c < 3; ++c) fc.fixCol[i][c] *= power;
+            fc.roomAmbient[3] *= 1.f + amount * (ambient - 1.f);
+        };
+        switch (m_gameLightsArea) {
+        case 2: { // Cafeteria and reception share a wing, away from the bathrooms.
+            const float dx = s.cameraPos[0] + 637.f, dy = s.cameraPos[1] + 290.f;
+            const float wing = std::clamp((400.f - dx*dx - dy*dy) / 300.f, 0.f, 1.f);
+            // The wood-panelled reception is one floor above the cafeteria.
+            const float floor = std::clamp((5.f - std::abs(s.cameraPos[2] - 7.f)) / 2.f, 0.f, 1.f);
+            const float reception = floor * std::clamp((144.f - dx*dx - dy*dy) / 95.f, 0.f, 1.f);
+            interior(reception, 0.025f, 5.f, 2.125f);
+            fc.windowLight[3] *= 1.f + dark * wing * (1.f - reception) * 0.85f;
+            break;
+        }
+        case 5: // Crabblesnitch's office
+            interior(1.f, 0.35f, 3.1f, 1.5f);
+            break;
+        case 23: // Staff room
+            interior(1.f, 0.42f, 3.f, 1.45f);
+            break;
+        case 30: { // Keep the shop windows. The basement has no direct sunlight.
+            const float basement = std::clamp((s.cameraPos[1] - 21.f) / 8.f, 0.f, 1.f);
+            interior(basement, 0.45f, 2.8f, 1.35f);
+            break;
+        }
+        case 14: // Boys' dorm: use the authored warm bounce in the dark corridors.
+            fc.roomAmbient[3] *= blend(1.f, 2.f);
+            fc.windowLight[3] *= blend(1.12f, 2.65f);
+            break;
+        case 20: { // Chemical plant: tank deck only, fade before the lower fence.
+            const float deck = std::clamp((6.f - std::abs(s.cameraPos[2] - 8.f)) / 3.f, 0.f, 1.f);
+            interior(1.f, 0.65f, 1.8f, 1.1f);
+            fc.windowLight[3] *= 1.f - deck * 0.40f;
+            break;
+        }
+        case 33: // Aquaberry
+        case 39: // Barber
+        case 56: // New Coventry barber
+            interior(1.f, 0.55f, 2.f, 1.2f);
+            break;
+        case 57: // Dropout safehouse
+        case 59: // Jock safehouse
+            interior(1.f, 0.5f, 2.5f, 1.25f);
+            break;
+        case 60: // Prep safehouse
+            interior(1.f, 0.55f, 2.8f, 1.3f);
+            fc.windowLight[3] *= blend(1.f, 1.28f);
+            break;
+        case 61: // Greaser safehouse
+            fc.windowLight[3] *= blend(1.f, 1.85f);
+            break;
+        case 4: // Chemistry: retain the fluorescent strips above the benches.
+            sunScale = blend(0.38f, 1.f);
+            fc.windowLight[3] *= blend(0.74f, 1.18f);
+            break;
+        case 35: { // Girls' dorm: direct light on the bottom landing, dark attic.
+            const float lower = std::clamp((-s.cameraPos[2] - 2.f) / 3.f, 0.f, 1.f);
+            const float upper = std::clamp(s.cameraPos[2] / 3.f, 0.f, 1.f);
+            sunScale = 1.f - lower * 0.88f;
+            fc.windowLight[3] *= 1.f + upper * blend(0.f, 0.85f);
+            break;
+        }
+        case 6: // Biology
+            interior(1.f, 0.70f, 1.8f, 1.1f);
+            fc.windowLight[3] *= blend(1.f, 1.13f);
+            break;
+        case 17: // Art
+            interior(1.f, 0.65f, 2.4f, 1.2f);
+            fc.windowLight[3] *= blend(1.f, 1.28f);
+            break;
+        case 8: // Boiler room, away from the lit fight pit
+            fc.windowLight[3] *= 1.f + dark * 0.75f * std::clamp((s.cameraPos[1] + 110.f) / 24.f, 0.f, 1.f);
+            break;
+        case 9: // Library
+            interior(1.f, 0.55f, 2.7f, 1.3f);
+            fc.windowLight[3] *= blend(1.05f, 1.32f);
+            break;
+        case 13: // Pool beyond the locker room, leaving the court unchanged.
+            fc.windowLight[3] *= 1.f + dark * 0.85f * std::clamp((-s.cameraPos[0] - 650.f) / 15.f, 0.f, 1.f);
+            break;
+        case 18: // Auto shop
+        case 19: // Auditorium
+            interior(1.f, 0.30f, 3.8f, 1.6f);
+            fc.windowLight[3] *= blend(1.f, 1.15f);
+            break;
+        case 29: // Bike shop
+            fc.windowLight[3] *= blend(1.f, 1.50f);
+            break;
+        case 32: // Harrington House: fade to normal on the open terrace.
+            interior(std::clamp((56.f - s.cameraPos[2]) / 3.f, 0.f, 1.f), 0.28f, 3.9f, 1.55f);
+            break;
+        case 40: // Observatory, dim even in sunlight
+            fc.windowLight[3] *= blend(2.1f, 1.65f);
+            break;
+        case 37: { // Funhouse: maze and mine between the stage and control room.
+            const float maze = std::clamp((6.f - std::abs(s.cameraPos[2] - 17.f)) / 3.f, 0.f, 1.f);
+            fc.windowLight[3] *= 1.f + dark * maze * 1.45f;
+            break;
+        }
+        case 54: // Warehouse
+            fc.windowLight[3] *= blend(1.f, 1.65f);
+            break;
+        case 46: // Salon
+            interior(1.f, 0.35f, 3.35f, 1.45f);
+            fc.windowLight[3] *= blend(0.78f, 0.84f);
+            break;
+        }
+        if (sunScale != 1.f)
+            for (int c = 0; c < 3; ++c) fc.sunColor[c] *= sunScale;
+        // Area 30 shares the comic shop and the basement. Only read preview data near
+        // these rooms. Lua selects the profile using the player position. Re-read the local preview at most 5 Hz.
+        const float* eye = s.cameraPos;
+        if (eye[0] > -755 && eye[0] < -705 && eye[1] > -5 && eye[1] < 55 &&
+            eye[2] > -10 && eye[2] < 7) {
+            static ULONGLONG nextRead = 0;
+            static float exposure = 1, lampScale = 1;
+            const auto now = GetTickCount64();
+            if (now >= nextRead) {
+                nextRead = now + 200;
+                const auto path = g_dir + L"..\\..\\_derpy_script_loader\\scripts\\room.live";
+                if (FILE* f = _wfopen(path.c_str(), L"rb")) {
+                    float ev;
+                    int lamps;
+                    char marker[4]{};
+                    if (fscanf(f, "%f %d %3s", &ev, &lamps, marker) == 3 &&
+                        !strcmp(marker, "end") && ev >= -6 && ev <= 1 && lamps >= 0 && lamps <= 200) {
+                        const float scale = std::exp2(ev);
+                        if (exposure != scale || lampScale != lamps * 0.01f)
+                            Log("Lighting Lab: area 30 %.2f EV, lamps %d%%", ev, lamps);
+                        exposure = scale;
+                        lampScale = lamps * 0.01f;
+                    }
+                    fclose(f);
+                }
+            }
+            fc.windowLight[3] *= exposure;
+            for (uint32_t i = 0; i < n; ++i)
+                for (int j = 0; j < 3; ++j) fc.lightCol[i][j] *= lampScale;
+        }
         fc.osd[2] = (m_rrNow && !m_rrFailed) ? 4.0e9f : m_samplePeriod;
         fc.osd[3] = 0.0f;
         memset(fc.osdText, 0, sizeof(fc.osdText));
@@ -1808,6 +2211,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     }
     if (const char* dv = getenv("BULLYRT_DEBUGVIEW")) m_debugMode = static_cast<uint32_t>(atoi(dv)) % 10;
     fc.debugMode = m_debugMode;
+    fc.originalGrade[0] = m_originalGrade;
     fc.pad2[0]   = s.fullRayTracing;
     fc.pad2[1]   = (m_rrNow && !m_rrFailed) ? 1u : 0u;
     fc.pad2[2]   = m_rrAlbedo ? 1u : 0u;
@@ -1858,14 +2262,16 @@ bool Bridge::ProcessSlot(FrameSlot& s)
 
     FrameList& fl  = m_lists[cur];
     m_listIndex    = (m_listIndex + 1) % 3;
+    IngestMs(ingestMark);
     if (m_internalFence->GetCompletedValue() < fl.fence) {
         const ULONGLONG waitStart = GetTickCount64();
         m_internalFence->SetEventOnCompletion(fl.fence, m_internalEvent);
         WaitForSingleObject(m_internalEvent, 5000);
         m_telListWaitMs += static_cast<double>(GetTickCount64() - waitStart);
     }
+    times.wait += IngestMs(ingestMark);
     if (fl.fence != 0) {
-        const D3D12_RANGE rr = {cur * 16u, cur * 16u + 16u};
+        const D3D12_RANGE rr = {cur * kStampBytes, (cur + 1) * kStampBytes};
         uint8_t* ts = nullptr;
         if (SUCCEEDED(m_timestampReadback->Map(0, &rr, reinterpret_cast<void**>(&ts)))) {
             const auto* p = reinterpret_cast<const uint64_t*>(ts + rr.Begin);
@@ -1896,6 +2302,8 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     cl->Reset(fl.alloc.Get(), nullptr);
     cl->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
 
+    IngestMs(ingestMark);
+    if (m_pools) RecordTextures(cl);
     for (PendingTexture& pt : m_pendingTextures) {
         D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
         dst.pResource = pt.texture.Get();
@@ -1919,6 +2327,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         m_freeAttrs.push_back(m_freedAttrs.front().index);
         m_freedAttrs.pop_front();
     }
+    if (m_pools) RecordMeshes(cl);
     for (Pending& p : m_pending) {
         D3D12_RAYTRACING_GEOMETRY_DESC g      = {};
         g.Type                                = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
@@ -1971,12 +2380,14 @@ bool Bridge::ProcessSlot(FrameSlot& s)
         Mesh& mesh = m_meshes[p.meshId];
         mesh.blas        = as;
         mesh.attr        = attr;
+        mesh.structure   = as->GetGPUVirtualAddress();
         mesh.attrIndex   = attrIndex;
         mesh.vertexCount = p.vertexCount;
         Retire(std::move(scratch));
         Retire(std::move(p.upload));
     }
     m_pending.clear();
+    times.record = IngestMs(ingestMark);
     D3D12_RESOURCE_BARRIER uav = {};
     uav.Type                   = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     cl->ResourceBarrier(1, &uav);
@@ -2044,7 +2455,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     if (SUCCEEDED(ib->Map(0, nullptr, reinterpret_cast<void**>(&mapped)))) {
         for (const Inst& in : instances) {
             auto it = m_meshes.find(in.meshId);
-            if (it == m_meshes.end() || !it->second.blas) continue;
+            if (it == m_meshes.end() || !it->second.structure) continue;
             if (in.flags & kInstanceGlow) continue;
             if (in.textureId) {
                 auto veilTex = m_cpuTex.find(in.textureId);
@@ -2118,7 +2529,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
                                                                       : D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE;
             if (in.flags & (kInstanceTwoSided | kInstanceGlass)) d.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             if (in.flags & kInstanceFrontCCW) d.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_FRONT_COUNTERCLOCKWISE;
-            d.AccelerationStructure = mesh.blas->GetGPUVirtualAddress();
+            d.AccelerationStructure = mesh.structure;
             ++written;
         }
         if (haveDyn) {
@@ -2216,7 +2627,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     }
     const UINT gx = (fc.size[0] + 7) / 8, gy = (fc.size[1] + 7) / 8;
 
-    if (m_optRT) {
+    if (traced) {
     bindOurs();
     cl->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
     cl->SetPipelineState(m_sharcUpdatePso.Get());
@@ -2413,7 +2824,7 @@ bool Bridge::ProcessSlot(FrameSlot& s)
     m_historyReset = false;
 
     cl->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, kGpuMarks - 1);
-    cl->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, kGpuMarks, m_timestampReadback.Get(), cur * (kGpuMarks * 8ull));
+    cl->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, kGpuMarks, m_timestampReadback.Get(), cur * kStampBytes);
     if (FAILED(cl->Close())) {
         Fail("command list Close failed");
         return false;
@@ -2511,7 +2922,11 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             m_gpuFrames = 0; m_paceOver40 = m_paceOver100 = 0; m_paceWorst = 0; m_paceStart = paceNow;
         }
     }
+    IngestMs(ingestMark);
     CollectRetired();
+    times.retire = IngestMs(ingestMark);
+    times.total  = IngestMs(ingestStart);
+    ReportIngest(frameId, times);
     return true;
 }
 
@@ -2587,7 +3002,7 @@ void Bridge::TelemetryLoop()
 void Bridge::Run()
 {
     Header& h = *g_header;
-    {
+    if (GetPrivateProfileIntW(L"Telemetry", L"Enabled", 1, (g_dir + L"..\\..\\BullyDX12.ini").c_str())) {
         HANDLE telemetry = CreateThread(nullptr, 0, &Bridge::TelemetryThread, this, 0, nullptr);
         if (telemetry) CloseHandle(telemetry);
     }
@@ -2636,6 +3051,15 @@ void Bridge::Run()
 
 void Bridge::UpdateOptions()
 {
+    // Lab only: what F9 does, without the key or the ini. See RaytracingBridge::TestShadowFailure.
+    static const char* const script = getenv("ARC_TEST") ? getenv("BULLYRT_TEST_SHADOWSKIP") : nullptr;
+    static const uint64_t scriptAt = script ? _strtoui64(script, nullptr, 10) : 0;
+    if (scriptAt && (m_framesDone == scriptAt || m_framesDone == scriptAt + 120)) {
+        m_optRT = m_framesDone != scriptAt;
+        if (m_optRT) m_historyReset = true;
+        if (g_header) g_header->rtDisabled = m_optRT ? 0u : 1u;
+        Log("Lab: RayTracing = %d at bridge frame %llu", m_optRT, m_framesDone);
+    }
         if (getenv("BULLYRT_TEST_NOKEYS")) return;
     const bool mods = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
     int* const flags[4] = {&m_optRT, &m_optReflections, &m_optSunShadows, &m_optLocalShadows};
@@ -2645,7 +3069,8 @@ void Bridge::UpdateOptions()
     if (f9 && !m_f9Down) {
         m_optRT = !m_optRT;
         WritePrivateProfileStringW(L"RTOptions", L"RayTracing", m_optRT ? L"1" : L"0", ini.c_str());
-        m_historyReset = true;
+        // Only when switched on: the last frames after switching off may still be traced, and must not turn noisy.
+        if (m_optRT) m_historyReset = true;
         m_osdUntil = GetTickCount64() + 3000;
         Log("Option RayTracing = %d (F9)", m_optRT);
         ShowText(m_optRT ? "RT LIGADO" : "RT DESLIGADO - JOGO ORIGINAL");
@@ -2735,6 +3160,7 @@ void Bridge::ReadSettings()
     m_sharcScale = read(L"Light", L"SharcScale", m_sharcScale);
     m_sharcTile = read(L"Light", L"SharcTile", m_sharcTile);
     m_sharcAccumulate = read(L"Light", L"SharcAccumulate", m_sharcAccumulate);
+    m_originalGrade = read(L"Light", L"OriginalGrade", 0.f);
     m_windowsPerRay = read(L"Light", L"WindowsPerRay", m_windowsPerRay);
     m_sharcStale = read(L"Light", L"SharcStale", m_sharcStale);
     m_sharcSurfaces = read(L"Light", L"SharcSurfaces", m_sharcSurfaces);
@@ -2811,6 +3237,36 @@ void Bridge::LoadLampCatalog()
         }
     }
     fclose(f);
+    // Balance fixed interior lights once, independently of camera position.
+    // Sum nearby source power at a reference distance of 3 m. Only dense
+    // clusters need the extra limit. Never scale a light before measuring
+    // its neighbours, otherwise the result depends on catalog order.
+    std::vector<size_t> rooms[64];
+    for (size_t i = 0; i < m_catalog.size(); ++i) {
+        const int area = m_catalog[i].area;
+        if (area > 1 && area < 64 && area != 22 && area != 31 && area != 42 && area != 43)
+            rooms[area].push_back(i);
+    }
+    const auto peak = [](const CatalogLamp& l) { return std::max({0.f, l.col[0], l.col[1], l.col[2]}); };
+    std::vector<float> scales(m_catalog.size(), 1.f);
+    for (const auto& room : rooms) {
+        for (const auto i : room) {
+            const auto& light = m_catalog[i];
+            float density = 0;
+            for (const auto j : room) {
+                const auto& other = m_catalog[j];
+                const float dx = light.pos[0] - other.pos[0], dy = light.pos[1] - other.pos[1], dz = light.pos[2] - other.pos[2];
+                const float d2 = dx*dx + dy*dy + dz*dz;
+                if (d2 >= 64.f) continue;
+                const float falloff = 1.f - d2 / 64.f;
+                density += peak(other) * (kCandelaToRadiance / (4.f * 3.14159265f)) * falloff * falloff / (9.f + d2);
+            }
+            const float single = 1.f / (1.f + std::max(0.f, peak(light) - 300.f) / 650.f);
+            scales[i] = std::min(single, 0.58f / std::max(0.58f, density));
+        }
+        for (const auto i : room)
+            for (float& channel : m_catalog[i].col) channel *= scales[i];
+    }
     Log("lamps.dat: %zu light fixtures", m_catalog.size());
 }
 
@@ -2883,7 +3339,7 @@ void Bridge::LoadGameLights()
     Log("Game lights: %d components in %d areas", total, files);
 }
 
-bool Bridge::UseGameLights(FrameConstants& fc, const FrameSlot& s)
+bool Bridge::UseGameLights(FrameConstants& fc, const FrameSlot& s, const bool* replaced)
 {
     if (!m_gameLightsRead) LoadGameLights();
     const uint32_t state = s.reserved2;
@@ -2949,6 +3405,9 @@ bool Bridge::UseGameLights(FrameConstants& fc, const FrameSlot& s)
     }
     uint32_t total = n;
     for (uint32_t j = 0; j < sent && total < kMaxLights; ++j) {
+        // The fixture pass already replaced this point light. Do not restore
+        // it from the original game slot when rebuilding the interior list.
+        if (replaced[j]) continue;
         bool same = false;
         for (uint32_t i = 0; i < n && !same; ++i) {
             const float dx = fc.lightPos[i][0] - s.lightPos[j][0], dy = fc.lightPos[i][1] - s.lightPos[j][1], dz = fc.lightPos[i][2] - s.lightPos[j][2];
@@ -2957,12 +3416,27 @@ bool Bridge::UseGameLights(FrameConstants& fc, const FrameSlot& s)
         if (same) continue;
         memcpy(fc.lightPos[total], s.lightPos[j], 16); memcpy(fc.lightCol[total], s.lightCol[j], 16);
         memcpy(fc.lightDir[total], s.lightDir[j], 16); memcpy(fc.lightAtt[total], s.lightAtt[j], 16);
+        // The proxy boosts point sources and extends their range for the street.
+        // Indoors these lights overlap the authored diffuse and bounced light.
+        if (s.lightCol[j][3] < -1.5f) {
+            for (int c = 0; c < 3; ++c) fc.lightCol[total][c] *= 0.16f;
+            fc.lightPos[total][3] /= 1.5f;
+        }
         ++total;
     }
     fc.lightCount = static_cast<float>(total);
     if (m_roomSunOn > 0.0f) {
         const auto distance2 = [&](const GameLight& g) {
             const float dx = g.pos[0] - s.cameraPos[0], dy = g.pos[1] - s.cameraPos[1], dz = g.pos[2] - s.cameraPos[2];
+            // The entrance windows illuminate the whole central stairwell.
+            // Rank their direction by distance to the lit aisle, not just the
+            // glass. Otherwise a cafeteria light wins until halfway to the door.
+            if (area == 2 && strcmp(g.name, "_D_mainhall") == 0) {
+                const float y = std::clamp(s.cameraPos[1], g.pos[1], -294.f);
+                const float z = std::clamp(s.cameraPos[2], 1.5f, g.pos[2]);
+                const float ay = s.cameraPos[1] - y, az = s.cameraPos[2] - z;
+                return dx * dx + ay * ay + az * az;
+            }
             const bool named = strstr(g.name, "Sun") || strstr(g.name, "sun") || strstr(g.name, "SUN");
             return (dx * dx + dy * dy + dz * dz) * (named ? 0.01f : 1.0f);
         };

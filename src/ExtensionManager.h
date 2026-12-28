@@ -1,9 +1,12 @@
 #pragma once
 #include "Common.h"
 
+#include <atomic>
 #include <map>
 
 namespace bdx12 {
+
+class Device9Proxy;
 
 class ExtensionManager final : public IHost {
 public:
@@ -13,7 +16,7 @@ public:
     void UnloadAll();
 
     void SetBackend(Backend b) { m_backend = b; }
-    void SetDevice9(IDirect3DDevice9* dev) { m_device9 = dev; }
+    void SetDevice9(IDirect3DDevice9* dev, Device9Proxy* proxy) { m_device9 = dev; m_proxy = proxy; }
     void AdvanceFrame(float dt) { ++m_frameIndex; m_lastDelta = dt; }
     float LastDelta() const { return m_lastDelta; }
 
@@ -59,8 +62,28 @@ public:
     uint64_t                   GetFrameIndex() const override { return m_frameIndex; }
     bool                       FindShaderConstant(ShaderStage stage, uint64_t hash, const char* name, UINT* reg,
                                                   UINT* count, UINT* set) override;
+    HRESULT                    IssueDraw(const DrawCallInfo& draw, const DrawReplacement* replacement) override;
+    void                       RestoreGameState() override;
+    void HoldPreviousFrame() override { m_holdFrame = true; }
+    IDirect3DDevice9*          GetRecordingDevice() override;
+    void                       RunInOrder(void (*function)(void*), void* context) override;
+    void                       SetSynchronous(bool on) override { m_synchronous = on; }
+    bool                       SpliceReady(IDirect3DSurface9* at) override;
+    ID3D12Resource*            PinResource(IDirect3DResource9* resource9) override;
+    ID3D12GraphicsCommandList* BeginSplicedList() override;
+    void                       DiscardSplicedList(ID3D12GraphicsCommandList* list) override;
+    bool                       Splice(IDirect3DSurface9* at, const SpliceJob& job) override;
+    bool                       Synchronous() const { return m_synchronous; }
+    void                       DispatchGameFrame();
+    bool ConsumeFrameHold() {
+        const bool hold = m_holdFrame;
+        m_holdFrame = false;
+        return hold;
+    }
 
 private:
+    bool m_holdFrame = false;
+    std::atomic<bool> m_synchronous{false};
     struct Loaded {
         HMODULE              module = nullptr;
         IExtension*          ext = nullptr;
@@ -75,6 +98,7 @@ private:
     std::map<std::string, ComPtr<IUnknown>>   m_registry;
     Backend                                   m_backend = Backend::Native;
     IDirect3DDevice9*                         m_device9 = nullptr;
+    Device9Proxy*                             m_proxy = nullptr;
     uint64_t                                  m_frameIndex = 0;
     float                                     m_lastDelta = 0.0f;
 };

@@ -1,7 +1,10 @@
 #include "ExtensionManager.h"
 #include "Config.h"
 #include "D3D12Context.h"
+#include "Presenter.h"
+#include "Splice.h"
 #include "ShaderOverride.h"
+#include "Proxy/Device9Proxy.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -190,6 +193,14 @@ void ExtensionManager::DispatchPostProcess(const PostProcessContext& ctx, size_t
     IExtension* e = m_postProcessors[passIndex];
     SafeCall(e->GetName() ? e->GetName() : "?", "OnPostProcess", [&] { e->OnPostProcess(ctx); });
 }
+void ExtensionManager::DispatchGameFrame()
+{
+    for (const Loaded& l : m_extensions) l.ext->OnGameFrame();
+}
+
+IDirect3DDevice9* ExtensionManager::GetRecordingDevice() { return Device9Proxy::RecordingDevice(); }
+void ExtensionManager::RunInOrder(void (*function)(void*), void* context) { Device9Proxy::RunInOrder(function, context); }
+
 void ExtensionManager::DispatchPresent(const FrameInfo& frame)
 {
     for (auto& l : m_extensions) SafeCall(l.name, "OnPresent", [&] { l.ext->OnPresent(frame); });
@@ -246,7 +257,7 @@ HRESULT ExtensionManager::ReturnResource(IDirect3DResource9* res9)
 
 ID3D12GraphicsCommandList* ExtensionManager::BeginCommandList()
 {
-    return D3D12Available() ? D3D12Context::Get().BeginCommandList() : nullptr;
+    return D3D12Available() ? D3D12Context::Get().BeginCommandList("an extension") : nullptr;
 }
 
 uint64_t ExtensionManager::ExecuteCommandList(ID3D12GraphicsCommandList* list)
@@ -254,8 +265,24 @@ uint64_t ExtensionManager::ExecuteCommandList(ID3D12GraphicsCommandList* list)
     return D3D12Available() ? D3D12Context::Get().Execute(list) : 0;
 }
 
+bool ExtensionManager::SpliceReady(IDirect3DSurface9* at)
+{
+    if (!D3D12Available()) return false;
+    Presenter::Get().BeforeHandOff(m_device9);  // the caller waits for the bridge next, and that one for the frame before
+    return splice::Ready(m_device9, at);
+}
+ID3D12Resource* ExtensionManager::PinResource(IDirect3DResource9* resource9) { return splice::Pin(resource9); }
+ID3D12GraphicsCommandList* ExtensionManager::BeginSplicedList() { return splice::Begin(); }
+void ExtensionManager::DiscardSplicedList(ID3D12GraphicsCommandList* list) { splice::Discard(list); }
+bool ExtensionManager::Splice(IDirect3DSurface9* at, const SpliceJob& job) { return splice::Post(m_device9, at, job); }
+
 uint64_t ExtensionManager::GetCompletedFenceValue() { return D3D12Context::Get().CompletedValue(); }
-void ExtensionManager::WaitForFence(uint64_t value) { D3D12Context::Get().Wait(value); }
+void ExtensionManager::WaitForFence(uint64_t value)
+{
+    if (!splice::Installed()) { D3D12Context::Get().Wait(value); return; }
+    splice::Settle();  // what was spliced in may still be on its way to the queue, behind `value`
+    D3D12Context::Get().WaitIdle();
+}
 
 void ExtensionManager::DeferredRelease(IUnknown* object)
 {
@@ -286,6 +313,16 @@ bool ExtensionManager::FindShaderConstant(ShaderStage stage, uint64_t hash, cons
     if (count) *count = c.registerCount;
     if (set) *set = c.registerSet;
     return true;
+}
+
+HRESULT ExtensionManager::IssueDraw(const DrawCallInfo& draw, const DrawReplacement* replacement)
+{
+    return m_proxy ? m_proxy->IssueDraw(draw, replacement) : D3DERR_INVALIDCALL;
+}
+
+void ExtensionManager::RestoreGameState()
+{
+    if (m_proxy) m_proxy->RestoreGameState();
 }
 
 }
