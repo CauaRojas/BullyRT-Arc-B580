@@ -79,6 +79,17 @@ python tools\lampcatalog.py "C:\Games\BullyLab" "C:\Games\BullyLab\BullyDX12\bri
 4. The 60 FPS setup used SilentPatch for Bully with `FPSLimit = 60` and `CustomMemoryMgr = 0`. Supply it and a compatible ASI loader separately. Keep `d3d9.dll` for BullyRT. The renderer alone does not raise the game's stock cap.
 5. With the game closed, rename any existing `BullyDX12.log` in the game copy and in `%LOCALAPPDATA%\BullyDX12` so an old log cannot pass the save check. Start the copy. **Insert** opens the renderer menu. **F9** toggles ray tracing. The preset uses borderless desktop resolution, so use a 1080p desktop to match the captures.
 
+### Optional anti-aliasing
+
+Set `SMAA=1` under `[PostFX]` in `BullyDX12.ini` and restart the game. Keep
+`SingleSample=1` so the RT bridge can read the depth buffer. The log should
+show `PostFX: SMAA 1x medium active` with your resolution.
+
+SMAA smooths edges in the final frame, including the HUD, and shares the last
+pass with sharpening and color grading. It works with RT on or off. It uses
+only the current frame, so fine details can still shimmer in motion.
+Set `SMAA=0` to restore the original post-processing.
+
 ### Optional pedestrian pop-in fix
 
 With the game closed, run this from the repository root to move the minimum on-screen spawn distance for ambient pedestrians from 25 to 38 game units. The maximum stays at 45. This affects the whole game wherever it uses that population setting, even with RT off.
@@ -120,8 +131,9 @@ It uses:
 - [D3D9On12](https://github.com/microsoft/D3D9On12) by Microsoft, the system component.
 - [NRD](https://github.com/NVIDIA-RTX/NRD), [NRI](https://github.com/NVIDIA-RTX/NRI), [RTXDI](https://github.com/NVIDIA-RTX/RTXDI-Library), [SHaRC](https://github.com/NVIDIA-RTX/SHARC) and [DLSS](https://github.com/NVIDIA/DLSS) by NVIDIA.
 - [Dear ImGui](https://github.com/ocornut/imgui) by Omar Cornut.
+- [SMAA](https://github.com/iryoku/smaa) by Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro and Diego Gutierrez. The PostFX extension embeds the compiled shaders and lookup tables. See the [SMAA license](external/SMAA/LICENSE.txt).
 
-The NVIDIA libraries and Dear ImGui are separate Git submodules under `external`.
+The NVIDIA libraries, Dear ImGui and SMAA are separate Git submodules under `external`.
 Their own licenses apply. See [Distribution notes](DISTRIBUTION.md) before packaging a build.
 
 Bully: Scholarship Edition and its game assets belong to their respective owners. This unofficial fan project is unaffiliated with Rockstar Games. No game installation files are included.

@@ -16,3 +16,6 @@
 [submodule "external/SHARC"]
 	path = external/SHARC
 	url = https://github.com/NVIDIA-RTX/SHARC.git
+[submodule "external/SMAA"]
+	path = external/SMAA
+	url = https://github.com/iryoku/smaa.git

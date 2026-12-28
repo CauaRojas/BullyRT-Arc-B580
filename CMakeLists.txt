@@ -30,6 +30,7 @@ function(bdx12_compile_shader target source entry profile varname)
         OUTPUT ${_out}
         COMMAND ${FXC_EXECUTABLE} /nologo /O3 /WX /T ${profile} /E ${entry} /Vn ${varname} /Fh ${_out} ${source}
         MAIN_DEPENDENCY ${source}
+        DEPENDS ${ARGN}
         COMMENT "fxc ${profile} ${_name}:${entry}"
         VERBATIM)
     target_sources(${target} PRIVATE ${_out})

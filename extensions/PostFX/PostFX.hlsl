@@ -30,11 +30,8 @@ VSOut VSMain(uint id : SV_VertexID)
 
 float Luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
-float4 PSMain(VSOut i) : SV_Target
+float3 SharpenScene(int2 p, float3 c)
 {
-    int2 p = int2(i.pos.xy);
-
-    float3 c = Scene.Load(int3(p, 0)).rgb;
     float3 n = Scene.Load(int3(p + int2(0, -1), 0)).rgb;
     float3 s = Scene.Load(int3(p + int2(0,  1), 0)).rgb;
     float3 w = Scene.Load(int3(p + int2(-1, 0), 0)).rgb;
@@ -46,8 +43,11 @@ float4 PSMain(VSOut i) : SV_Target
     amp = sqrt(amp);
     float3 wgt = -amp * lerp(0.125, 0.2, saturate(Sharpen));
     float3 col = saturate((c + (n + s + w + e) * wgt) / (1.0 + 4.0 * wgt));
-    col = lerp(c, col, step(1e-4, Sharpen));
+    return lerp(c, col, step(1e-4, Sharpen));
+}
 
+float4 Grade(VSOut i, float3 col)
+{
     float l = Luma(col);
     col = lerp(l.xxx, col, Saturation);
     float sat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));
@@ -59,4 +59,10 @@ float4 PSMain(VSOut i) : SV_Target
     col *= 1.0 - Vignette * dot(d, d) * 2.0;
 
     return float4(saturate(col), 1.0);
+}
+
+float4 PSMain(VSOut i) : SV_Target
+{
+    int2 p = int2(i.pos.xy);
+    return Grade(i, SharpenScene(p, Scene.Load(int3(p, 0)).rgb));
 }
