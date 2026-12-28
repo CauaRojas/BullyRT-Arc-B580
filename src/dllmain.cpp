@@ -186,23 +186,26 @@ BDX_RAW_FORWARD(DebugSetMute)
 BDX_RAW_FORWARD(Direct3D9EnableMaximizedWindowedModeShim)
 
 // Steam 1.200. When all 200 entries are occupied the allocator returns null.
-// The original branch skips construction but still calls the method at 5E61B0.
-// Use the existing failed-creation path. EBX is zero, so it skips release.
+// The failed-creation path at 5E6891 still compares the missing entry against
+// the list. On allocation failure, skip both initialization and comparison.
+// JE preserves ZF, so the preceding JE takes us straight to the shared return.
 static bool GuardFullPool()
 {
     if (reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)) != 0x400000) return false;
     auto site = reinterpret_cast<uint8_t*>(0x5E6829);
     const uint8_t allocation[] = {0x8B,0x0D,0x24,0xF6,0xC0,0,0xE8,0xEC,0xED,0xFF,0xFF,
                                   0x3B,0xC3,0x74,0x09,0x8B,0xC8,0xE8,0x61,0xEF,0xFF,0xFF};
-    const uint8_t failure[] = {0x85,0xDB,0x74,0x09,0x6A,0x01,0x8B,0xCB,0xE8,0xA2,0xF7,0xFF,0xFF,
-                               0x8B,0x8E,0x20,0x03,0,0};
+    const uint8_t earlyExit[] = {0x0F,0x84,0xB6,0,0,0}; // JE 5E68DF
+    const uint8_t epilogue[] = {0x5F,0x5E,0x5B,0x81,0xC4,0xA8,0,0,0,0xC2,0x04,0};
     if (memcmp(site, allocation, sizeof allocation) ||
-        memcmp(reinterpret_cast<const void*>(0x5E6891), failure, sizeof failure)) return false;
+        memcmp(reinterpret_cast<const void*>(0x5E6823), earlyExit, sizeof earlyExit) ||
+        memcmp(reinterpret_cast<const void*>(0x5E68DF), epilogue, sizeof epilogue)) return false;
     auto offset = site + 14;
     DWORD old, tmp;
     if (!VirtualProtect(offset, 1, PAGE_EXECUTE_READWRITE, &old)) return false;
-    static_assert(0x5E6891 - 0x5E6838 <= 127);
-    *offset = 0x5E6891 - 0x5E6838;
+    constexpr int displacement = 0x5E6823 - 0x5E6838;
+    static_assert(displacement >= -128 && displacement <= 127);
+    *offset = static_cast<uint8_t>(displacement);
     const BOOL restored = VirtualProtect(offset, 1, old, &tmp);
     return FlushInstructionCache(GetCurrentProcess(), offset, 1) && restored;
 }
