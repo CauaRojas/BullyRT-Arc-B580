@@ -77,13 +77,13 @@ python tools\lampcatalog.py "C:\Games\BullyLab" "C:\Games\BullyLab\BullyDX12\bri
 ```
 
 4. The 60 FPS setup used SilentPatch for Bully with `FPSLimit = 60` and `CustomMemoryMgr = 0`. Supply it and a compatible ASI loader separately. Keep `d3d9.dll` for BullyRT. The renderer alone does not raise the game's stock cap.
-5. Start the copy. **Insert** opens the renderer menu. **F9** toggles ray tracing. The preset uses borderless desktop resolution, so use a 1080p desktop to match the captures.
+5. With the game closed, rename any existing `BullyDX12.log` in the game copy and in `%LOCALAPPDATA%\BullyDX12` so an old log cannot pass the save check. Start the copy. **Insert** opens the renderer menu. **F9** toggles ray tracing. The preset uses borderless desktop resolution, so use a 1080p desktop to match the captures.
 
 ## Testing notes
 
 The first launch after clearing the shader cache can take about a minute. Frame pacing varies with the scene. The 60 FPS target is not a guarantee, and game timing has not been verified across every mission or minigame.
 
-**Before saving**, check the current session's `BullyDX12.log` for `Test60 private Documents:` followed by the expected private folder. If the proxy did not load, the game can still use your regular saves. Quit without saving if the redirect is missing.
+**Before saving**, confirm that this launch created a new `BullyDX12.log` in one of those locations. Look for `Test60 private Documents:` followed by the expected private folder. If the proxy did not load, the game can still use your regular saves. Quit without saving if the redirect is missing.
 
 For startup failures, check `BullyDX12.log` in the game folder or `%LOCALAPPDATA%\BullyDX12`. The latter also contains `startup.txt`. Review logs for private paths before sharing.
 

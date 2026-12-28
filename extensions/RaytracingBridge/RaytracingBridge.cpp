@@ -161,7 +161,7 @@ struct SubmitLab {
     }
 };
 
-// Lab only. Share one upload allocation across cached immutable skin meshes.
+// Share one upload allocation across cached immutable skin meshes.
 struct PackedSkin { UINT vertex=0,index=0,generation=0; };
 struct SkinArena {
     ComPtr<IDirect3DVertexBuffer9> vb;
