@@ -15,23 +15,33 @@ HRESULT WINAPI TestFolder(HWND window, int id, HANDLE token, DWORD flags, LPSTR 
 }
 
 // Only this lab build, only the known x86 Bully executable. Refuse to start unprotected.
-bool InstallTestFolder()
+const char* InstallTestFolder()
 {
     auto base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     auto pe = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-    if (pe->FileHeader.TimeDateStamp != 0x493fea7e || pe->OptionalHeader.SizeOfImage != 0x1cf3000) return false;
+    if (pe->FileHeader.TimeDateStamp != 0x493fea7e || pe->OptionalHeader.SizeOfImage != 0x1cf3000)
+        return "Unsupported Bully.exe. Use the Steam 1.200 executable.";
     auto dir = GameDirectory() + L"TestSaves";
     if (GetConfig().backgroundTest) {
         wchar_t buf[MAX_PATH];
         auto n = GetEnvironmentVariableW(L"ARC_TEST", buf, MAX_PATH);
-        if (!n || n >= MAX_PATH) return false;
+        if (!n || n >= MAX_PATH) return "ARC_TEST is empty or too long.";
         dir = std::wstring(buf) + L"\\saves";
     }
-    auto attr = GetFileAttributesW((dir + L"\\Bully Scholarship Edition").c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
-    attr = GetFileAttributesW(dir.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
-    if (!WideCharToMultiByte(CP_ACP, 0, dir.c_str(), -1, privateDocs, MAX_PATH-50, nullptr, nullptr)) return false;
+    const auto ordinaryFolder = [](const std::wstring& path) {
+        const DWORD attr = GetFileAttributesW(path.c_str());
+        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
+    };
+    if (!ordinaryFolder(dir))
+        return "Private save root missing or linked. Create a regular TestSaves folder beside Bully.exe (or saves under ARC_TEST).";
+    if (!ordinaryFolder(dir + L"\\Bully Scholarship Edition"))
+        return "Create a regular Bully Scholarship Edition folder inside the private save root.";
+
+    // The game uses the ANSI path. Reject substitutions that could redirect saves elsewhere.
+    wchar_t roundTrip[MAX_PATH];
+    if (!WideCharToMultiByte(CP_ACP, 0, dir.c_str(), -1, privateDocs, MAX_PATH - 50, nullptr, nullptr) ||
+        !MultiByteToWideChar(CP_ACP, 0, privateDocs, -1, roundTrip, MAX_PATH) || dir != roundTrip)
+        return "Private save path cannot be represented exactly. Use a shorter game path with plain ASCII characters.";
     auto imports = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + pe->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
     for (; imports->Name; ++imports) {
         if (!imports->OriginalFirstThunk) continue;
@@ -42,12 +52,15 @@ bool InstallTestFolder()
             auto entry = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + name->u1.AddressOfData);
             if (strcmp(entry->Name, "SHGetFolderPathA")) continue;
             DWORD old;
-            if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) return false;
+            if (!VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old))
+                return "Could not enable the private Documents redirect.";
             originalFolder = reinterpret_cast<decltype(originalFolder)>(slot->u1.Function);
             slot->u1.Function = reinterpret_cast<ULONG_PTR>(&TestFolder);
-            return VirtualProtect(slot, sizeof(*slot), old, &old) != FALSE;
+            if (!VirtualProtect(slot, sizeof(*slot), old, &old))
+                return "Could not restore memory protection after installing the private Documents redirect.";
+            return nullptr;
         }
     }
-    return false;
+    return "Bully.exe has no SHGetFolderPathA import. Cannot isolate saves.";
 }
 }

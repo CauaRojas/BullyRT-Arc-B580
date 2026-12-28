@@ -338,9 +338,15 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
         Startup("BullyDX12.ini read");
         LogInit(GameDirectory() + L"BullyDX12.log", GetConfig().logLevel);
         Startup("log opened");
-        if (!InstallTestFolder()) ExitProcess(83);
+        if (const char* reason = InstallTestFolder()) {
+            BDX_ERROR("Exit 83: %s", reason);
+            Startup(reason);
+            ExitProcess(83);
+        }
         if (!GuardFullPool()) {
-            BDX_ERROR("Full pool guard failed, stopping before gameplay");
+            const char* reason = "Exit 84: full pool guard failed. Check Bully.exe and conflicting game patches.";
+            BDX_ERROR("%s", reason);
+            Startup(reason);
             ExitProcess(84);
         }
         BDX_INFO("Full pool guard active (200 entries)");

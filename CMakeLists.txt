@@ -86,7 +86,7 @@ if(BULLYDX12_DEPLOY)
         COMMENT "Deploying d3d9.dll to ${BULLY_GAME_DIR}")
 endif()
 
-option(BULLYDX12_BUILD_TESTS "Build the integration test harness" ON)
+option(BULLYDX12_BUILD_TESTS "Build test harnesses (the game-only proxy rejects non-Bully executables)" OFF)
 if(BULLYDX12_BUILD_TESTS)
     add_executable(BullyDX12_TestHarness tests/TestHarness.cpp)
     target_compile_definitions(BullyDX12_TestHarness PRIVATE UNICODE _UNICODE)

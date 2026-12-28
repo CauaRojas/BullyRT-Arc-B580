@@ -24,17 +24,33 @@ These are gameplay captures from the B580. Click a thumbnail for the full frame.
 
 ## Build from source
 
-Use 64-bit Windows 10 or 11, the PC version of Bully (Steam 1.200), Git with Git LFS, Visual Studio 2022 with **Desktop development with C++**, CMake tools, a recent Windows SDK with FXC and DXC, and Python 3. The first build downloads dependencies.
-
-From the root of a Git checkout, run these commands in Command Prompt. GitHub's ZIP download leaves out submodules.
+Use 64-bit Windows 10 or 11, Bully on PC (Steam 1.200), Git, MSVC with **Desktop development with C++**, CMake, a recent Windows SDK with FXC and DXC, and Python 3. Run the commands from the repository root. GitHub's ZIP leaves out dependencies, so start from a Git clone.
 
 ```bat
-git lfs install --local
 git submodule update --init
-build.bat Release
 ```
 
-The script builds the Win32 game proxy and extensions in `build` and the x64 ray-tracing bridge in `build64`. It leaves your game folder alone.
+### Ninja (verified)
+
+Install Ninja and open an **x86 Native Tools Command Prompt**. Make sure `fxc.exe` is on PATH. Build the game proxy and extensions here.
+
+```bat
+cmake -S . -B out/ninja-x86 -G Ninja -DCMAKE_BUILD_TYPE=Release -DBULLYDX12_BUILD_TESTS=OFF
+cmake --build out/ninja-x86 -j 3
+```
+
+Open a separate **x64 Native Tools Command Prompt** at the repository root. Make sure `dxc.exe` is on PATH. Build the ray-tracing bridge here.
+
+```bat
+cmake -S bridge -B out/ninja-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.10
+cmake --build out/ninja-x64 -j 3
+```
+
+Both builds were tested with MSVC and Ninja. The bridge verification used cached dependencies. A first build needs network access to download them.
+
+### Visual Studio alternative (untested)
+
+With Visual Studio 2022 and CMake tools installed, run `build.bat Release` in a Developer Command Prompt. If your SDK is outside the usual Windows Kits folder, add its shader compilers to PATH. This route uses different output folders, shown below. Neither build deploys to the game.
 
 ## Try it in a separate game copy
 
@@ -44,15 +60,15 @@ The script builds the Win32 game proxy and extensions in `build` and the x64 ray
 1. In the copy, create `TestSaves\Bully Scholarship Edition` beside `Bully.exe`. Start fresh or copy a spare save into that folder. Leave your original save where it is.
 2. Copy these files into the **game copy**, creating the destination folders as needed.
 
-| From the repository | Destination relative to the game copy |
-|---|---|
-| `build\Release\d3d9.dll` | `d3d9.dll` |
-| `dist\BullyDX12.ini` | `BullyDX12.ini` |
-| `build\extensions\PostFX\Release\PostFX.dll` | `BullyDX12\extensions\PostFX.dll` |
-| `build\extensions\RaytracingBridge\Release\RaytracingBridge.dll` | `BullyDX12\extensions\RaytracingBridge.dll` |
-| `build64\Release\BullyRTBridge.exe` | `BullyDX12\bridge\BullyRTBridge.exe` |
-| `build64\Release\D3D12\D3D12Core.dll` | `BullyDX12\bridge\D3D12\D3D12Core.dll` |
-| `bridge\materials.ini` | `BullyDX12\bridge\materials.ini` |
+| Ninja | Visual Studio | Destination in the game copy |
+|---|---|---|
+| `out\ninja-x86\d3d9.dll` | `build\Release\d3d9.dll` | `d3d9.dll` |
+| `dist\BullyDX12.ini` | `dist\BullyDX12.ini` | `BullyDX12.ini` |
+| `out\ninja-x86\extensions\PostFX\PostFX.dll` | `build\extensions\PostFX\Release\PostFX.dll` | `BullyDX12\extensions\PostFX.dll` |
+| `out\ninja-x86\extensions\RaytracingBridge\RaytracingBridge.dll` | `build\extensions\RaytracingBridge\Release\RaytracingBridge.dll` | `BullyDX12\extensions\RaytracingBridge.dll` |
+| `out\ninja-x64\BullyRTBridge.exe` | `build64\Release\BullyRTBridge.exe` | `BullyDX12\bridge\BullyRTBridge.exe` |
+| `out\ninja-x64\D3D12\D3D12Core.dll` | `build64\Release\D3D12\D3D12Core.dll` | `BullyDX12\bridge\D3D12\D3D12Core.dll` |
+| `bridge\materials.ini` | `bridge\materials.ini` | `BullyDX12\bridge\materials.ini` |
 
 3. Generate the lamp catalog from your own game files. Replace the example path in both arguments.
 
@@ -67,7 +83,13 @@ python tools\lampcatalog.py "C:\Games\BullyLab" "C:\Games\BullyLab\BullyDX12\bri
 
 The first launch after clearing the shader cache can take about a minute. Frame pacing varies with the scene. The 60 FPS target is not a guarantee, and game timing has not been verified across every mission or minigame.
 
-For startup problems check `BullyDX12.log` and `BullyDX12\bridge\BullyRTBridge.log`. Logs can contain local paths. Review them before sharing.
+**Before saving**, check the current session's `BullyDX12.log` for `Test60 private Documents:` followed by the expected private folder. If the proxy did not load, the game can still use your regular saves. Quit without saving if the redirect is missing.
+
+For startup failures, check `BullyDX12.log` in the game folder or `%LOCALAPPDATA%\BullyDX12`. The latter also contains `startup.txt`. Review logs for private paths before sharing.
+
+- **Exit 83** means the private save redirect failed. Check the executable version, both save folders and the exact reason in the log. A short path with plain ASCII characters avoids conversion problems.
+- **Exit 84** means the game memory guard could not be installed. Check for a modified executable or conflicting patches.
+- For lighting problems, check `BullyDX12\bridge\BullyRTBridge.log`. Per-frame CSV logs are off by default. For a timing trace set `FrameLog=1` under `[Telemetry]` with `Enabled=0` and restart. This replaces `Test60-frames.csv` each session.
 
 To try the optional [Lighting Lab script](tools/LightingLab.lua) with [Derpy's Script Loader 5](https://bullylua.neocities.org/downloads), place it in `_derpy_script_loader\scripts`. Press **F6** in free roam to inspect the comic shop and basement. Use a disposable save, avoid missions and allow each area to load before jumping again. Rapid jumps have stalled the game in testing.
 
@@ -77,7 +99,7 @@ This is my personal B580 setup. I don't take pull requests or provide build supp
 
 ## Credits and license
 
-The original [BullyRT v0.1.2](https://github.com/lucid29a/BullyRT/tree/v0.1.2) is by **lucid29a**. The Arc fork changes the renderer, lighting, memory management, diagnostics and preset. See the Git history for dated changes.
+The original [BullyRT v0.1.2](https://github.com/lucid29a/BullyRT/tree/v0.1.2) is by **lucid29a**. Modified December 2026. The Arc fork changes the renderer, lighting, memory management, diagnostics and preset. See the Git history for dated changes.
 
 BullyRT is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).
 

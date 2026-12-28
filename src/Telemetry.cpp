@@ -221,17 +221,19 @@ void Init()
 void OnPresent(LARGE_INTEGER start, LARGE_INTEGER afterPipeline, LARGE_INTEGER afterLimit, LARGE_INTEGER end, HRESULT presentResult)
 {
     if (!g_started) Start();
-    // Test60 only. No sampler thread or screen capture. One buffered row per frame.
+    // Optional frame times without the sampler thread or screen capture.
     if (!g_enabled && !GetConfig().backgroundTest) {
-        static FILE* frames = [] {
+        static FILE* frames = []() -> FILE* {
+            if (!GetConfig().GetInt("Telemetry", "FrameLog", 0)) return nullptr;
             FILE* fp = nullptr;
             if (_wfopen_s(&fp, (GameDirectory() + L"Test60-frames.csv").c_str(), L"w") != 0) return fp;
             fprintf(fp, "uptime_ms,frame_ms,present_ms,result\n");
             return fp;
         }();
+        if (!frames) return;
         static LARGE_INTEGER hz = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
         static unsigned rows = 0;
-        if (frames && g_prevEnd) {
+        if (g_prevEnd) {
             fprintf(frames, "%llu,%.3f,%.3f,%08lx\n", GetTickCount64(),
                     (end.QuadPart - g_prevEnd) * 1000.0 / hz.QuadPart,
                     (end.QuadPart - afterLimit.QuadPart) * 1000.0 / hz.QuadPart, presentResult);
