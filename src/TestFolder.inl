@@ -14,13 +14,22 @@ HRESULT WINAPI TestFolder(HWND window, int id, HANDLE token, DWORD flags, LPSTR 
     return S_OK;
 }
 
-// Only this lab build, only the known x86 Bully executable. Refuse to start unprotected.
+// Keep private saves by default. Automated runs always use isolated saves.
+bool UseGameSaves()
+{
+    return !GetConfig().backgroundTest && GetConfig().GetString("Saves", "UseGameSaves", L"0") == L"1";
+}
+
 const char* InstallTestFolder()
 {
     auto base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
     auto pe = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
     if (pe->FileHeader.TimeDateStamp != 0x493fea7e || pe->OptionalHeader.SizeOfImage != 0x1cf3000)
         return "Unsupported Bully.exe. Use the Steam 1.200 executable.";
+    if (UseGameSaves()) {
+        BDX_INFO("Saves: using the game's normal Documents folder");
+        return nullptr;
+    }
     auto dir = GameDirectory() + L"TestSaves";
     if (GetConfig().backgroundTest) {
         wchar_t buf[MAX_PATH];

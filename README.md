@@ -55,9 +55,9 @@ With Visual Studio 2022 and CMake tools installed, run `build.bat Release` in a 
 ## Try it in a separate game copy
 
 > [!IMPORTANT]
-> Use a disposable, writable copy of the game. This branch redirects the game's Documents lookup to a private folder. It exits with code 83 if the executable or the save folders fail validation. Keep your real saves backed up and use ordinary folders, never junctions or symlinks.
+> Use a disposable, writable copy of the game. By default, the game uses a private save folder. It exits with code 83 if the executable or the save folders fail validation. Keep your real saves backed up and use ordinary folders, never junctions or symlinks.
 
-1. In the copy, create `TestSaves\Bully Scholarship Edition` beside `Bully.exe`. Start fresh or copy a spare save into that folder. Leave your original save where it is.
+1. For private saves, create `TestSaves\Bully Scholarship Edition` beside `Bully.exe`. Start fresh or copy a spare save into that folder. Leave your original save where it is. To use your normal Documents saves instead, skip creating this folder and set `UseGameSaves=1` under `[Saves]` in the installed `BullyDX12.ini` before launch. Switching folders does not copy or merge progress. Runs with `ARC_TEST` always use isolated saves.
 2. Copy these files into the **game copy**, creating the destination folders as needed.
 
 | Ninja | Visual Studio | Destination in the game copy |
@@ -83,11 +83,11 @@ python tools\lampcatalog.py "C:\Games\BullyLab" "C:\Games\BullyLab\BullyDX12\bri
 
 The first launch after clearing the shader cache can take about a minute. Frame pacing varies with the scene. The 60 FPS target is not a guarantee, and game timing has not been verified across every mission or minigame.
 
-**Before saving**, confirm that this launch created a new `BullyDX12.log` in one of those locations. Look for `Test60 private Documents:` followed by the expected private folder. If the proxy did not load, the game can still use your regular saves. Quit without saving if the redirect is missing.
+**Before saving**, confirm that this launch created a new `BullyDX12.log` in one of those locations. For private saves, look for `Test60 private Documents:` followed by the expected private folder. If the proxy did not load, the game can still use your regular saves. For normal saves, look for `Saves: using the game's normal Documents folder`. Quit without saving if the log does not match your choice.
 
 For startup failures, check `BullyDX12.log` in the game folder or `%LOCALAPPDATA%\BullyDX12`. The latter also contains `startup.txt`. Review logs for private paths before sharing.
 
-- **Exit 83** means the private save redirect failed. Check the executable version, both save folders and the exact reason in the log. A short path with plain ASCII characters avoids conversion problems.
+- **Exit 83** means the executable check or private save setup failed. Check the exact reason in the log. A short path with plain ASCII characters avoids conversion problems.
 - **Exit 84** means the game memory guard could not be installed. Check for a modified executable or conflicting patches.
 - For lighting problems, check `BullyDX12\bridge\BullyRTBridge.log`. Per-frame CSV logs are off by default. For a timing trace set `FrameLog=1` under `[Telemetry]` with `Enabled=0` and restart. This replaces `Test60-frames.csv` each session.
 
