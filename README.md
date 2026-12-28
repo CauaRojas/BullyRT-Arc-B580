@@ -2,9 +2,9 @@
 
 A personal **Intel Arc B580** fork of [lucid29a's BullyRT](https://github.com/lucid29a/BullyRT) for *Bully: Scholarship Edition* on PC. I tuned it for **1080p output and a 60 FPS target** on that card. Other GPUs are untested here.
 
-![Afternoon sunlight crossing the Bullworth crest inside the main entrance](docs/screenshots/entrance.jpg)
+![Sunlight from the tall windows falls across the entrance hall, seen from the stair landing](docs/screenshots/entrance.jpg)
 
-*Bullworth Academy, main entrance. Captured during a walk from the principal's office.*
+*Bullworth Academy, looking down from the stairs toward the main entrance.*
 
 **Source only.** Bring your own game and build locally. There are no prebuilt downloads for this fork. For the original project and its releases, visit [upstream](https://github.com/lucid29a/BullyRT).
 
