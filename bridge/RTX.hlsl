@@ -121,7 +121,37 @@ cbuffer Frame : register(b0)
     uint4  FixCells[256];
     uint4  FixList[1024];
     float4 OriginalGrade;
+    float4 RoomSunInfo;
+    float4 WindowPos[16], WindowSun[16];
 };
+
+// School reception shares a draw with the sunlit hall beyond its railing.
+float ReceptionWeight(float3 p)
+{
+    if (RoomSunInfo.y == 0) return 0;
+    const float2 d = p.xy - float2(-637, -290);
+    return saturate((5 - abs(p.z - 7)) * 0.5) * saturate((144 - dot(d, d)) / 95);
+}
+
+float DaylightAt(float3 p)
+{
+    return 1 - 0.975 * ReceptionWeight(p);
+}
+
+// Pick one direction per receiver, independent of camera position and history.
+// Shadow rays, indirect hits and volumetrics all use the same partition.
+float3 SunAt(float3 p)
+{
+    if (RoomSunInfo.x == 0) return SunDir.xyz;
+    uint best = 0;
+    float nearest = 1e30;
+    [loop] for (uint i = 0; i < (uint)RoomSunInfo.x; ++i) {
+        const float3 d = p - WindowPos[i].xyz;
+        const float d2 = dot(d, d);
+        if (d2 < nearest) { nearest = d2; best = i; }
+    }
+    return WindowSun[best].xyz;
+}
 
 #define OPT_REFLECTIONS ((RtOptions & 1u) != 0)
 #define OPT_SUN         ((RtOptions & 2u) != 0)
@@ -525,17 +555,18 @@ float3 RoomAmbientAt(float3 p)
         if (zone != 0u) c *= saturate(1.0 - (length(LightPos[i].xyz - p) - (float)zone * 2.0) / 5.0);
         sum += c;
     }
-    return sum / max(max(sum.r, max(sum.g, sum.b)), 1.0) * RoomAmbient.w;
+    return sum / max(max(sum.r, max(sum.g, sum.b)), 1.0) * RoomAmbient.w * (1 + 1.125 * ReceptionWeight(p));
 }
 
 float3 FixtureGlowAt(float3 p);
 float3 ShadeHit(float3 p, Hit hit)
 {
-    float nl = saturate(dot(hit.N, SunDir.xyz));
+    const float3 localSun = SunAt(p);
+    float nl = saturate(dot(hit.N, localSun));
     float vis = 0;
-    if (OPT_SUN && nl > 0 && !Occluded(p + hit.N * 0.05, SunDir.xyz, 500, hit.N)) vis = 1;
+    if (OPT_SUN && nl > 0 && !Occluded(p + hit.N * 0.05, localSun, 500, hit.N)) vis = 1;
     const float3 skyHere = FullRT != 0 ? 0.0 : Sky(hit.N);
-    return hit.albedo * (SunColor.rgb * nl * vis + skyHere + hit.emissive + RoomAmbientAt(p)) + (FullRT != 0 ? 0.0 : hit.baked * HitBaked);
+    return hit.albedo * ((SunColor.rgb * nl * vis + skyHere) * DaylightAt(p) + hit.emissive + RoomAmbientAt(p)) + (FullRT != 0 ? 0.0 : hit.baked * HitBaked);
 }
 
 float3 OutsideLight(float3 dir, Hit hit)
@@ -778,7 +809,7 @@ float3 SamplePortals(float3 p, float3 n, float3 ng, inout uint seed)
     }
     if (TraceFromFloor(p, l, max(dist - 0.05, 0.01), ng) < NRD_FP16_MAX) return 0;
     const float3 glass = float3(PortalU[chosen].w, PortalV[chosen].w, PortalC[chosen].w);
-    return Sky(l) * glass * amount;
+    return Sky(l) * glass * amount * DaylightAt(p);
 }
 
 float3 SampleDirect(float3 p, float3 n, float3 ng, inout uint seed)
@@ -892,7 +923,7 @@ void CSSharcUpdate(uint3 id : SV_DispatchThreadID)
         const float3 n = h.N;
         h = TraceLayered(o, dir, 60.0, n);
         if (h.t >= NRD_FP16_MAX) {
-            SharcUpdateMiss(sharc, state, Sky(dir) * (asfloat(Expo.Load(52)) > 0.5 ? (h.glass ? PortalInfo.w : 0.0) : 1.0));
+            SharcUpdateMiss(sharc, state, Sky(dir) * DaylightAt(p) * (asfloat(Expo.Load(52)) > 0.5 ? (h.glass ? PortalInfo.w : 0.0) : 1.0));
             return;
         }
         p = o + dir * h.t + h.N * 0.03;
@@ -938,11 +969,12 @@ VolSample VolLight(uint index, float3 q, float2 uv, bool skyAverage, bool roofed
     if (index == kVolSun) {
         if (!OPT_SUN || !roofed || SunColor.r + SunColor.g + SunColor.b < 0.05) return s;
         float3 st, sb;
-        Basis(SunDir.xyz, st, sb);
+        const float3 localSun = SunAt(q);
+        Basis(localSun, st, sb);
         const float r = sqrt(uv.x) * SunDir.w, a = 6.2831853 * uv.y;
-        s.dir = normalize(SunDir.xyz + st * (r * cos(a)) + sb * (r * sin(a)));
+        s.dir = normalize(localSun + st * (r * cos(a)) + sb * (r * sin(a)));
         s.dist = 300.0;
-        s.radiance = SunColor.rgb * max(Bounce.y, 0.0) * CloudShadow(q);
+        s.radiance = SunColor.rgb * DaylightAt(q) * max(Bounce.y, 0.0) * CloudShadow(q);
         return s;
     }
     if (index < 32u) {
@@ -968,7 +1000,7 @@ VolSample VolLight(uint index, float3 q, float2 uv, bool skyAverage, bool roofed
     s.dir = d / s.dist;
     s.stop = 0.05;
     const float amount = min(PortalInfo.y * abs(dot(s.dir, PortalN[w].xyz)) * PortalN[w].w / (3.14159265 * d2), 8.0 * PortalInfo.y / 80.0);
-    s.radiance = (skyAverage ? SkyColor.rgb * 0.8 : Sky(s.dir)) * float3(PortalU[w].w, PortalV[w].w, PortalC[w].w) * amount;
+    s.radiance = (skyAverage ? SkyColor.rgb * 0.8 : Sky(s.dir)) * float3(PortalU[w].w, PortalV[w].w, PortalC[w].w) * amount * DaylightAt(q);
     return s;
 }
 float VolTarget(VolSample s) { return max(dot(s.radiance, float3(0.3, 0.6, 0.1)), 0.0); }
@@ -1124,13 +1156,14 @@ void CSFroxel(uint3 id : SV_DispatchThreadID)
     }
     if (OPT_VOLUMETRIC && VolInfo.z > 0.0 && OPT_SUN && SunColor.r + SunColor.g + SunColor.b > 0.05) {
         float3 st, sb;
-        Basis(SunDir.xyz, st, sb);
+        const float3 localSun = SunAt(q);
+        Basis(localSun, st, sb);
         const float rs = sqrt(Rand(seed)) * SunDir.w, as = 6.2831853 * Rand(seed);
-        const float3 Ls = normalize(SunDir.xyz + st * (rs * cos(as)) + sb * (rs * sin(as)));
+        const float3 Ls = normalize(localSun + st * (rs * cos(as)) + sb * (rs * sin(as)));
         if (TraceFaces(q, Ls, 300.0, RAY_FLAG_NONE).t >= NRD_FP16_MAX) {
             const bool roofed = asfloat(Expo.Load(52)) < 0.02 || TraceFaces(q, float3(0, 0, 1), 40.0, RAY_FLAG_NONE).t < NRD_FP16_MAX;
             if (roofed) {
-                const float3 L = SunColor.rgb * max(Bounce.y, 0.0);
+                const float3 L = SunColor.rgb * DaylightAt(q) * max(Bounce.y, 0.0);
                 const float Y = dot(L, float3(0.25, 0.5, 0.25)), Co = 0.5 * (L.r - L.b), Cg = -0.25 * L.r + 0.5 * L.g - 0.25 * L.b;
                 shY += float4(Y * 0.282095, Y * 0.488603 * Ls);
                 shC += float2(Co, Cg) * 0.282095;
@@ -1352,19 +1385,20 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
     OutViewZ[px]  = viewZ;
     OutNormal[px] = NRD_FrontEnd_PackNormalAndRoughness(N, rough, 0);
 
-    float NoL = dot(N, SunDir.xyz);
+    const float3 localSun = SunAt(P);
+    float NoL = dot(N, localSun);
     float penumbra = 0;
     const bool isPane = matClass > 0.398 && matClass < 0.42;
     if (isPane) {
-        if (OPT_SUN && NoL < 0) penumbra = SIGMA_FrontEnd_PackPenumbra(TraceAnyFace(P - N * 0.4, SunDir.xyz, 1000.0, -N), SunDir.w);
-    } else if (OPT_SUN && NoL > 0 && dot(Ng, SunDir.xyz) > 0) {
+        if (OPT_SUN && NoL < 0) penumbra = SIGMA_FrontEnd_PackPenumbra(TraceAnyFace(P - N * 0.4, localSun, 1000.0, -N), SunDir.w);
+    } else if (OPT_SUN && NoL > 0 && dot(Ng, localSun) > 0) {
         float3 st, sb;
-        Basis(SunDir.xyz, st, sb);
+        Basis(localSun, st, sb);
         const float frame8 = (float)(asuint(ProjParams.w) & 7u);
         const float ign = frac(52.9829189 * frac(dot(float2(px) + 5.588238 * frame8, float2(0.06711056, 0.00583715))));
         const float sunA = RR_ACTIVE ? Rand(seed) : ign, sunB = RR_ACTIVE ? Rand(seed) : frac(ign * 1.61803 + 0.5);
         float r = character ? 0.0 : sqrt(sunA) * SunDir.w, a = 6.2831853 * sunB;
-        float3 L = normalize(SunDir.xyz + st * (r * cos(a)) + sb * (r * sin(a)));
+        float3 L = normalize(localSun + st * (r * cos(a)) + sb * (r * sin(a)));
         penumbra = SIGMA_FrontEnd_PackPenumbra(TraceFromFloor(origin, L, 1000.0, Ng), SunDir.w);
     }
     OutPenumbra[px] = Valid(penumbra);
@@ -1420,7 +1454,7 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
                 if (near > 0.0) hitLight = max(hitLight - hit.albedo * RoomAmbientAt(origin + dir * hit.t) * near, 0.0);
             }
         }
-        float3 ind = isHit ? hitLight : (character ? Sky(dir) : OutsideLight(dir, hit));
+        float3 ind = isHit ? hitLight : (character ? Sky(dir) : OutsideLight(dir, hit)) * DaylightAt(P);
         const float3 directHere = character ? SamplePortals(origin, N, Ng, seed) : (useRestir ? restirLight + SampleFixtures(origin, N, Ng, seed) : SampleDirect(origin, N, Ng, seed));
         float3 rad = 0;
         if (!character && isHit && !fromCache && secondBounce > 0.0 && Rand(seed) < secondBounce) {
@@ -1445,7 +1479,7 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
                 }
                 if (!cached2) in2 = ShadeHit(hp2, hit2) + hit2.albedo * SampleDirect(hp2 + hit2.N * 0.03, hit2.N, hit2.N, seed);
             } else {
-                in2 = OutsideLight(dir2, hit2);
+                in2 = OutsideLight(dir2, hit2) * DaylightAt(p1);
             }
             ind += hit.albedo * in2 / secondBounce;
         }
@@ -1495,7 +1529,7 @@ void CSTrace(uint3 id : SV_DispatchThreadID)
                 const float  ambient = asfloat(Expo.Load(44));
                 rad = ShadeHit(hp, hit) + hit.albedo * (SampleLights(hp, hit.N, hit.N, seed) + SampleFixtures(hp, hit.N, hit.N, seed) + (ambient > 0.0 ? ambient : 0.0));
             } else {
-                rad = Sky(R);
+                rad = Sky(R) * DaylightAt(P);
             }
         }
         OutSpec[px] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(min(Valid(rad), IsMirror(GAlbedo[src].a) ? 16.0 : 2.0), REBLUR_FrontEnd_GetNormHitDist(dist2, viewZ, HitDistParams, rough), true);
@@ -1759,6 +1793,7 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
     float3 N = hasN ? normalize(gN) : normalize(CameraPos.xyz - P0);
     const float rough = hasN ? clamp(g.w, 0.05, 1.0) : 1.0;
     const float3 P = WorldFromDepth(src, d);
+    const float3 localSun = SunAt(P);
     const float3 V = normalize(CameraPos.xyz - P);
     const bool character = GAlbedo[src].a > 0.75 && GAlbedo[src].a < 0.9;
     if (!character) N = TrustedNormal(N, src, P, V);
@@ -1770,7 +1805,7 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
     // The Arc path uses the edge-aware SIGMA result above. Keeping the ray
     // query out of this shader also avoids its register cost on every pixel.
 #ifndef ARC_COMPOSITE
-    if (OPT_SUN && RtScale > 1 && !character && dot(N, SunDir.xyz) > 0.0 && shadow > 0.02 && shadow < 0.98) {
+    if (OPT_SUN && RtScale > 1 && !character && dot(N, localSun) > 0.0 && shadow > 0.02 && shadow < 0.98) {
         gRayMin = 0.0005;
         gRayMask = 0xFF;
         float ngBest;
@@ -1778,20 +1813,20 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
         const float  distC = distance(CameraPos.xyz, P);
         const float3 oC = P + NgC * (0.02 + distC * 0.0015) + V * (0.02 + distC * 0.002);
         float3 st, sb;
-        Basis(SunDir.xyz, st, sb);
+        Basis(localSun, st, sb);
         static const float2 disk[4] = {float2(0.35, 0.2), float2(-0.2, 0.35), float2(-0.35, -0.2), float2(0.2, -0.35)};
         const float rot = (px.x & 1u) != (px.y & 1u) ? -1.0 : 1.0;
         float visible = 0;
-        if (dot(NgC, SunDir.xyz) > 0.0)
+        if (dot(NgC, localSun) > 0.0)
             for (int k = 0; k < 4; ++k) {
-                const float3 L = normalize(SunDir.xyz + (st * disk[k].x + sb * disk[k].y * rot) * SunDir.w);
+                const float3 L = normalize(localSun + (st * disk[k].x + sb * disk[k].y * rot) * SunDir.w);
                 if (TraceFromFloor(oC, L, 1000.0, NgC) >= NRD_FP16_MAX) visible += 0.25;
             }
         shadow = visible;
     }
 #endif
     float3 direct = 0;
-    if (shadow > 0.001 && !(GAlbedo[src].a > 0.398 && GAlbedo[src].a < 0.42)) direct = SunColor.rgb * saturate(dot(N, SunDir.xyz)) * shadow * CloudShadow(P);
+    if (shadow > 0.001 && !(GAlbedo[src].a > 0.398 && GAlbedo[src].a < 0.42)) direct = SunColor.rgb * DaylightAt(P) * saturate(dot(N, localSun)) * shadow * CloudShadow(P);
     const float3 ind    = indRaw * Strength.z;
     const float  F0     = lerp(0.04, 0.08, saturate((0.5 - rough) / 0.35));
     const float  F      = (F0 + (1 - F0) * pow(1 - saturate(dot(N, V)), 5)) * (1 - rough);
@@ -1813,7 +1848,7 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
         const float  lumL  = dot(SunColor.rgb, float3(0.3, 0.6, 0.1)) * 0.6 + dot(Sky(float3(0, 0, 1)), float3(0.3, 0.6, 0.1)) * 1.2;
         const float  leaf  = (GAlbedo[src].a > 0.42 && GAlbedo[src].a < 0.75) ? 1.0 : 0.0;
         const bool   pane  = GAlbedo[src].a > 0.398 && GAlbedo[src].a < 0.42;
-        const float3 paneLight = pane ? Sky(-V) * 2.4 + SunColor.rgb * saturate(-dot(N, SunDir.xyz)) * shadow * 0.25 : float3(0, 0, 0);
+        const float3 paneLight = pane ? DaylightAt(P) * (Sky(-V) * 2.4 + SunColor.rgb * saturate(-dot(N, localSun)) * shadow * 0.25) : float3(0, 0, 0);
         const float3 through = paneLight;
         const float  offShare = (OPT_SUN ? 0.0 : 0.5) + (OPT_LIGHTING != 0 ? 0.0 : 0.5);
         const float3 painted  = 0.0;
@@ -2022,7 +2057,7 @@ void CSNoisy(uint3 id : SV_DispatchThreadID)
                 const float ds = Depth[s];
                 if (ds >= 0.99999 || ds <= 0.0) continue;
                 const float litN = OutPenumbra[l] >= NRD_FP16_MAX * 0.5 ? 1.0 : 0.0;
-                fill += Valid(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(OutDiff[l]).rgb) * Strength.z + SunColor.rgb * litN * 0.6;
+                fill += Valid(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(OutDiff[l]).rgb) * Strength.z + SunColor.rgb * DaylightAt(WorldFromDepth(s, ds)) * litN * 0.6;
                 fw += 1;
             }
         OutRRColor[lp] = float4(fw > 0 ? fill / fw : Sky(float3(0, 0, 1)), 1);
@@ -2031,6 +2066,7 @@ void CSNoisy(uint3 id : SV_DispatchThreadID)
         return;
     }
     const float3 P = WorldFromDepth(px, d);
+    const float3 localSun = SunAt(P);
     const float3 V = normalize(CameraPos.xyz - P);
     const float3 gN = g.xyz * 2 - 1;
     float3 N = dot(gN, gN) > 0.05 ? normalize(gN) : V;
@@ -2042,7 +2078,7 @@ void CSNoisy(uint3 id : SV_DispatchThreadID)
     if (!character) N = TrustedNormal(N, px, P, V);
     const float3 albedo = GAlbedo[px].rgb;
     const float  lit = OutPenumbra[lp] >= NRD_FP16_MAX * 0.5 ? 1.0 : 0.0;
-    const float3 direct = (OPT_SUN && !pane) ? SunColor.rgb * saturate(dot(N, SunDir.xyz)) * lit * CloudShadow(P) : float3(0, 0, 0);
+    const float3 direct = (OPT_SUN && !pane) ? SunColor.rgb * DaylightAt(P) * saturate(dot(N, localSun)) * lit * CloudShadow(P) : float3(0, 0, 0);
     float3 ind = Valid(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(OutDiff[lp]).rgb) * Strength.z;
     {
         float most = 0;
@@ -2060,7 +2096,7 @@ void CSNoisy(uint3 id : SV_DispatchThreadID)
     const float3 spec = Valid(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(OutSpec[lp]).rgb);
     const float  F0 = lerp(0.04, 0.08, saturate((0.5 - rough) / 0.35));
     const float  F  = (F0 + (1 - F0) * pow(1 - saturate(dot(N, V)), 5)) * (1 - rough);
-    const float3 paneLight = pane ? Sky(-V) * 2.4 + SunColor.rgb * saturate(-dot(N, SunDir.xyz)) * lit * 0.25 : float3(0, 0, 0);
+    const float3 paneLight = pane ? DaylightAt(P) * (Sky(-V) * 2.4 + SunColor.rgb * saturate(-dot(N, localSun)) * lit * 0.25) : float3(0, 0, 0);
     const float  emit = (matA > 0.04 && matA < 0.394) ? (matA - 0.05) / 0.35 * 255.0 / 8.0 : 0.0;
     const bool   withAlbedo = Pad2.y != 0u;
     const float3 color = mirror ? spec * 0.9

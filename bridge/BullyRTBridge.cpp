@@ -279,6 +279,8 @@ struct FrameConstants {
     uint32_t fixCells[1024];
     uint32_t fixList[4096];
     float originalGrade[4];
+    float roomSunInfo[4];
+    float windowPos[16][4], windowSun[16][4];
 };
 static_assert(sizeof(FrameConstants) <= kFrameCbStride, "constant buffer stride");
 
@@ -360,9 +362,6 @@ private:
     std::vector<GameLight> m_gameLights[64];
     bool m_gameLightsRead = false;
     int m_gameLightsArea = -2;
-    const GameLight* m_roomSunLight = nullptr;
-    float m_roomSun[3] = {0.0f, 0.0f, 1.0f};
-    bool m_haveRoomSun = false;
     float m_gameArea = -1.0f, m_gameHour = -1.0f, m_gameLightPower = 1.0f, m_gameLightAmbient = 1.0f, m_gameDaylight = 0.0f, m_roomSunOn = 1.0f, m_roomSunPower = 3.0f, m_decalGlow = 1.8f, m_decalLight = 0.35f, m_sharcAccumulate = 32.0f, m_sharcStale = 64.0f, m_windowsPerRay = 128.0f;
     void LoadGameLights();
     bool UseGameLights(FrameConstants& fc, const FrameSlot& s, const bool* replaced);
@@ -2071,7 +2070,18 @@ bool Bridge::ProcessSlot(FrameSlot& s)
             // The wood-panelled reception is one floor above the cafeteria.
             const float floor = std::clamp((5.f - std::abs(s.cameraPos[2] - 7.f)) / 2.f, 0.f, 1.f);
             const float reception = floor * std::clamp((144.f - dx*dx - dy*dy) / 95.f, 0.f, 1.f);
-            interior(reception, 0.025f, 5.f, 2.125f);
+            // The balcony sees the entire atrium. Only boost lamps in reception
+            // and let the shader apply the daylight adjustment at each surface.
+            if (fc.fixInfo[0] >= 1.f) {
+                fc.roomSunInfo[1] = 1.f;
+                for (int i = 0; i < static_cast<int>(fc.fixInfo[0]); ++i) {
+                    const auto& p = fc.fixPos[i];
+                    const float x = p[0] + 637.f, y = p[1] + 290.f;
+                    const float level = std::clamp((5.f - std::abs(p[2] - 7.f)) / 2.f, 0.f, 1.f);
+                    const float weight = level * std::clamp((144.f - x*x - y*y) / 95.f, 0.f, 1.f);
+                    for (int c = 0; c < 3; ++c) fc.fixCol[i][c] *= 1.f + 4.f * weight;
+                }
+            }
             fc.windowLight[3] *= 1.f + dark * wing * (1.f - reception) * 0.85f;
             break;
         }
@@ -3350,8 +3360,6 @@ bool Bridge::UseGameLights(FrameConstants& fc, const FrameSlot& s, const bool* r
     const bool use = area >= 0 && area < 64 && !outdoors && !m_gameLights[area].empty();
     if (area != m_gameLightsArea) {
         m_gameLightsArea = area;
-        m_roomSunLight = nullptr;
-        m_haveRoomSun = false;
         Log("Game area %d, hour %d: %s, %zu light components", area, hour, use ? "using them" : "not used", area >= 0 && area < 64 ? m_gameLights[area].size() : size_t(0));
         Log("Sun colour %.2f %.2f %.2f, clouds %.2f, sky %.2f %.2f %.2f, strength %.2f %.2f %.2f %.2f", fc.sunColor[0], fc.sunColor[1], fc.sunColor[2], s.clouds[0], fc.skyColor[0], fc.skyColor[1], fc.skyColor[2], fc.strength[0], fc.strength[1], fc.strength[2], fc.strength[3]);
     }
@@ -3426,36 +3434,25 @@ bool Bridge::UseGameLights(FrameConstants& fc, const FrameSlot& s, const bool* r
     }
     fc.lightCount = static_cast<float>(total);
     if (m_roomSunOn > 0.0f) {
-        const auto distance2 = [&](const GameLight& g) {
-            const float dx = g.pos[0] - s.cameraPos[0], dy = g.pos[1] - s.cameraPos[1], dz = g.pos[2] - s.cameraPos[2];
-            // The entrance windows illuminate the whole central stairwell.
-            // Rank their direction by distance to the lit aisle, not just the
-            // glass. Otherwise a cafeteria light wins until halfway to the door.
-            if (area == 2 && strcmp(g.name, "_D_mainhall") == 0) {
-                const float y = std::clamp(s.cameraPos[1], g.pos[1], -294.f);
-                const float z = std::clamp(s.cameraPos[2], 1.5f, g.pos[2]);
-                const float ay = s.cameraPos[1] - y, az = s.cameraPos[2] - z;
-                return dx * dx + ay * ay + az * az;
-            }
-            const bool named = strstr(g.name, "Sun") || strstr(g.name, "sun") || strstr(g.name, "SUN");
-            return (dx * dx + dy * dy + dz * dz) * (named ? 0.01f : 1.0f);
-        };
-        const GameLight* best = nullptr;
-        float bestD2 = 1e30f;
+        // Keep all authored directions in world space. The largest stock interior
+        // has 16. A single direction needs no per-surface search.
+        unsigned count = 0;
         for (const GameLight& g : m_gameLights[area]) {
             if (!g.daylight || !g.spot || g.cutscene || g.dir[2] > -0.05f || g.dir[2] < -0.95f) continue;
-            const float d2 = distance2(g);
-            if (d2 < bestD2) { bestD2 = d2; best = &g; }
+            if (count == std::size(fc.windowPos)) break;
+            const float inv = 1.f / std::sqrt(g.dir[0]*g.dir[0] + g.dir[1]*g.dir[1] + g.dir[2]*g.dir[2]);
+            for (int c = 0; c < 3; ++c) {
+                fc.windowPos[count][c] = g.pos[c];
+                fc.windowSun[count][c] = -g.dir[c] * inv;
+            }
+            ++count;
         }
-        if (best && (!m_roomSunLight || bestD2 < distance2(*m_roomSunLight) * 0.5f)) m_roomSunLight = best;
-        if (m_roomSunLight) {
-            const float* to = m_roomSunLight->dir;
-            const float blend = m_haveRoomSun ? 0.08f : 1.0f;
-            float len = 0.0f;
-            for (int c = 0; c < 3; ++c) { m_roomSun[c] += (-to[c] - m_roomSun[c]) * blend; len += m_roomSun[c] * m_roomSun[c]; }
-            len = std::sqrt(std::max(len, 1e-8f));
-            for (int c = 0; c < 3; ++c) { m_roomSun[c] /= len; fc.sunDir[c] = m_roomSun[c]; fc.sunColor[c] *= m_roomSunPower; }
-            m_haveRoomSun = true;
+        if (count) {
+            fc.roomSunInfo[0] = count > 1 ? static_cast<float>(count) : 0.f;
+            for (int c = 0; c < 3; ++c) {
+                fc.sunDir[c] = fc.windowSun[0][c];
+                fc.sunColor[c] *= m_roomSunPower;
+            }
         }
     }
     return true;
