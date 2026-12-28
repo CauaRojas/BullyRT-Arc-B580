@@ -79,6 +79,18 @@ python tools\lampcatalog.py "C:\Games\BullyLab" "C:\Games\BullyLab\BullyDX12\bri
 4. The 60 FPS setup used SilentPatch for Bully with `FPSLimit = 60` and `CustomMemoryMgr = 0`. Supply it and a compatible ASI loader separately. Keep `d3d9.dll` for BullyRT. The renderer alone does not raise the game's stock cap.
 5. With the game closed, rename any existing `BullyDX12.log` in the game copy and in `%LOCALAPPDATA%\BullyDX12` so an old log cannot pass the save check. Start the copy. **Insert** opens the renderer menu. **F9** toggles ray tracing. The preset uses borderless desktop resolution, so use a 1080p desktop to match the captures.
 
+### Optional pedestrian pop-in fix
+
+With the game closed, run this from the repository root to move the minimum on-screen spawn distance for ambient pedestrians from 25 to 38 game units. The maximum stays at 45. This affects the whole game wherever it uses that population setting, even with RT off.
+
+```bat
+python tools\pedpop.py "C:\Games\BullyLab"
+```
+
+The tool edits one value in your copy of `Config\dat\PedPop.dat`. Append `--restore` to return it to 25. If you already use a population mod, check its settings first.
+
+Across four downtown walks per setting, the median distance at which the game first reported a new pedestrian on screen ahead rose from 31 to 42 units. Streets looked a little less crowded up close. Average FPS was similar (55.2 before, 55.7 after), while the 99th-percentile frame time went from 34.0 to 34.8 ms.
+
 ## Testing notes
 
 The first launch after clearing the shader cache can take about a minute. Frame pacing varies with the scene. The 60 FPS target is not a guarantee, and game timing has not been verified across every mission or minigame.
